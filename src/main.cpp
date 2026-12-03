@@ -22,6 +22,7 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QVariantMap>
+#include <clocale>
 #include <cmath>
 #include <memory>
 #include <algorithm>
@@ -251,6 +252,8 @@ int main(int argc, char *argv[])
     // Outlive all application/Qt objects, then drain before static teardown.
     const auto loggingLifetime = qScopeGuard([] { FileLogger::shutdownInstalled(); });
     PerformanceApplication app(argc, argv);
+    // Qt adopts the system locale during startup. libmpv requires C numeric parsing.
+    std::setlocale(LC_NUMERIC, "C");
 #ifdef Q_OS_MACOS
     FinderOpenEvents finder;
     app.installEventFilter(&finder);
