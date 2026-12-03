@@ -1,6 +1,6 @@
 # Frame
 
-**A modern video player for Windows and Linux. Every important feature is one key away.**
+**A modern video player for Windows, Linux, and Apple Silicon Macs. Every important feature is one key away.**
 
 Frame opens your film and gets out of the way. The controls fade when you stop moving the mouse, and the keyboard reaches everything else: subtitles, chapters, speed, the playlist, screenshots. You never dig through a menu bar to find them.
 
@@ -8,13 +8,15 @@ Frame opens your film and gets out of the way. The controls fade when you stop m
 
 ## Download
 
-Open **[Releases](../../releases/latest)** and pick the file for your computer:
+Windows and Ubuntu packages are available from **[Releases](../../releases/latest)**.
 
 | Your computer | Download | How to install |
 |---|---|---|
 | Windows 10 or 11 (64-bit) | `Frame-Setup-0.8.1.exe` | Run it and follow the steps. |
 | Windows, without installing | `Frame-0.8.1-win-x64.zip` | Unzip it anywhere and open `frame.exe`. |
 | Ubuntu 26.04 (64-bit) | `frame_0.8.1_amd64.deb` | Open it in App Center, or run `sudo apt install ./frame_0.8.1_amd64.deb`. |
+
+**Apple Silicon Mac (preview).** Open `Frame-0.8.1-macOS-arm64.pkg` and follow the installer to add Frame to Applications. This preview installer is unsigned. The [macOS pull request](https://github.com/VahamCooKey/Frame/pull/1) links to the build checks. Successful macOS jobs provide the installer in the `Frame-macOS-arm64` artifact.
 
 Setup on Windows has one box to tick if you want Frame to open your video files. Music files are a separate choice. You can also right-click any video and pick **Open with → Frame**.
 
