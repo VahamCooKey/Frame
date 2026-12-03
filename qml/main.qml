@@ -851,9 +851,15 @@ Window {
     // A later launch handed its files to this window (main.cpp
     // SingleInstance). Same policy as the command line: one file gets the
     // folder enqueue unless the sender passed --no-enqueue.
+    property bool externalOpenReady: false
+    property var pendingExternalOpens: []
     function openExternal(paths, enqueue) {
         if (!paths || paths.length === 0)
             return
+        if (!externalOpenReady) {
+            pendingExternalOpens.push({ paths: paths, enqueue: enqueue })
+            return
+        }
         if (paths.length === 1 && !enqueue)
             Player.openFile(paths[0])
         else
@@ -946,7 +952,13 @@ Window {
                 // audio-only forever ("Video: no video"). item creation
                 // (onLoaded) is NOT enough — the context appears on the
                 // item's first render pass, one or more frames later.
-                onRenderContextReady: root.openStartupFile()
+                onRenderContextReady: {
+                    root.externalOpenReady = true
+                    root.openStartupFile()
+                    for (const request of root.pendingExternalOpens)
+                        root.openExternal(request.paths, request.enqueue)
+                    root.pendingExternalOpens = []
+                }
             }
         }
     }

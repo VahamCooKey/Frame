@@ -12,6 +12,10 @@
 #include <QQuickImageProvider>
 #include <QQuickWindow>
 #include <QSurfaceFormat>
+#ifdef Q_OS_MACOS
+#include <QFileOpenEvent>
+#include <utility>
+#endif
 #include "core/FileLogger.h"
 #include <QScopeGuard>
 #include <QSettings>
@@ -71,6 +75,35 @@ private:
     QMutex m_mutex;
     QImage m_current;
 };
+
+#ifdef Q_OS_MACOS
+// Finder sends Apple events to both new and running windows. Keep startup
+// events until QML is ready and deliver a multi-selection in one batch.
+class FinderOpenEvents final : public QObject {
+public:
+    FinderOpenEvents() { timer.setSingleShot(true); }
+
+    const QStringList &pendingFiles() const { return files; }
+    QStringList takeFiles() { return std::exchange(files, {}); }
+    QTimer timer;
+
+protected:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() != QEvent::FileOpen)
+            return false;
+        const QString path = static_cast<QFileOpenEvent *>(event)->file();
+        if (path.isEmpty())
+            return false;
+        files.append(path);
+        timer.start(0);
+        return true;
+    }
+
+private:
+    QStringList files;
+};
+#endif
 
 // F41: "90", "90.5", "1:30", "01:30:00.250" -> seconds; -1 on garbage.
 // A19: the parser moved to PlayerController so the F6b go-to-time dialog and
@@ -218,6 +251,10 @@ int main(int argc, char *argv[])
     // Outlive all application/Qt objects, then drain before static teardown.
     const auto loggingLifetime = qScopeGuard([] { FileLogger::shutdownInstalled(); });
     PerformanceApplication app(argc, argv);
+#ifdef Q_OS_MACOS
+    FinderOpenEvents finder;
+    app.installEventFilter(&finder);
+#endif
     QGuiApplication::setOrganizationName(QStringLiteral("Frame"));
     QGuiApplication::setApplicationName(QStringLiteral("Frame"));
     QGuiApplication::setApplicationVersion(QStringLiteral(FRAME_VERSION));
@@ -289,12 +326,18 @@ int main(int argc, char *argv[])
     const bool standalone = parser.isSet(newWindowOption) || selftestRun
                             || QStandardPaths::isTestModeEnabled()
                             || !settings.value(QStringLiteral("general/singleInstance"), true).toBool();
+    const QStringList positionalFiles = parser.positionalArguments();
+    QStringList handoffFiles = positionalFiles;
+#ifdef Q_OS_MACOS
+    QCoreApplication::processEvents();
+    handoffFiles.append(finder.pendingFiles());
+#endif
     if (!standalone) {
         native->allowForegroundHandoff();
-        if (SingleInstance::forwardToRunning(parser.positionalArguments(),
+        if (SingleInstance::forwardToRunning(handoffFiles,
                                              !parser.isSet(noEnqueueOption))) {
             qInfo("startup: handed %lld file(s) to the running instance",
-                  static_cast<long long>(parser.positionalArguments().size()));
+                  static_cast<long long>(handoffFiles.size()));
             return 0;
         }
         instance.listen();
@@ -320,10 +363,9 @@ int main(int argc, char *argv[])
         player.setFileDefaults(preferences.fileDefaults());
     });
     PlaylistSession playlist(&player, &settings);
-    playlist.restoreIfEmpty(!parser.positionalArguments().isEmpty() || selftestRun);
+    playlist.restoreIfEmpty(!handoffFiles.isEmpty() || selftestRun);
     QObject::connect(&app, &QGuiApplication::aboutToQuit, &playlist, &PlaylistSession::finish);
     QString startupFile;
-    const QStringList positionalFiles = parser.positionalArguments();
     for (const QString &arg : positionalFiles) {
         const QString resolved = player.resolveOpenTarget(arg);
         if (!resolved.isEmpty()) {
@@ -604,22 +646,29 @@ int main(int argc, char *argv[])
 
         // Files from a later launch open here, through the same path as the
         // command line, and the window comes forward.
-        QObject::connect(&instance, &SingleInstance::openRequested, window,
-                         [window, &player, &native](const QStringList &files, bool enqueue) {
-                             QStringList targets;
-                             for (const QString &file : files) {
-                                 const QString resolved = player.resolveOpenTarget(file);
-                                 if (!resolved.isEmpty())
-                                     targets.append(resolved);
-                                 else
-                                     qWarning("handoff: skipping unopenable '%ls'", qUtf16Printable(file));
-                             }
-                             if (!targets.isEmpty())
-                                 QMetaObject::invokeMethod(window, "openExternal",
-                                                           Q_ARG(QVariant, QVariant(targets)),
-                                                           Q_ARG(QVariant, QVariant(enqueue)));
-                             native->raiseToFront();
-                         });
+        const auto openExternalFiles = [window, &player, &native](const QStringList &files, bool enqueue) {
+            QStringList targets;
+            for (const QString &file : files) {
+                const QString resolved = player.resolveOpenTarget(file);
+                if (!resolved.isEmpty())
+                    targets.append(resolved);
+                else
+                    qWarning("handoff: skipping unopenable '%ls'", qUtf16Printable(file));
+            }
+            if (!targets.isEmpty())
+                QMetaObject::invokeMethod(window, "openExternal",
+                                          Q_ARG(QVariant, QVariant(targets)),
+                                          Q_ARG(QVariant, QVariant(enqueue)));
+            native->raiseToFront();
+        };
+        QObject::connect(&instance, &SingleInstance::openRequested, window, openExternalFiles);
+#ifdef Q_OS_MACOS
+        QObject::connect(&finder.timer, &QTimer::timeout, window, [&finder, openExternalFiles] {
+            openExternalFiles(finder.takeFiles(), true);
+        });
+        if (!finder.pendingFiles().isEmpty())
+            finder.timer.start(0);
+#endif
         QObject::connect(window, &QQuickWindow::frameSwapped, &app,
                          [&firstFrameLogged, t0]() {
                              if (firstFrameLogged)

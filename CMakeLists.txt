@@ -70,6 +70,7 @@ if(APPLE)
     set_source_files_properties("${frame_icon}" assets/input.conf PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
     target_sources(frame PRIVATE "${frame_icon}" assets/input.conf)
     set_target_properties(frame PROPERTIES MACOSX_BUNDLE_ICON_FILE Frame.icns MACOSX_BUNDLE TRUE OUTPUT_NAME Frame
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/installer/Info.plist.in"
         MACOSX_BUNDLE_BUNDLE_NAME Frame
         MACOSX_BUNDLE_GUI_IDENTIFIER "com.vahamcookey.frame"
         MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
