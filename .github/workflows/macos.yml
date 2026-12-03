@@ -9,6 +9,10 @@ permissions:
 jobs:
   package:
     runs-on: macos-15
+    env:
+      # Drive Qt Quick frames on the GUI thread on the hosted virtual display.
+      QSG_RENDER_LOOP: basic
+      QSG_INFO: '1'
     steps:
       - uses: actions/checkout@v4
       - name: Build, package and smoke-test Frame
