@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+# Defaults belong to the person using Finder on the startup disk.
+[ "$3" = "/" ] || exit 0
+uid=$(/usr/bin/stat -f %u /dev/console)
+[ "$uid" -ne 0 ] || exit 0
+exec /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "#$uid" \
+    /Applications/Frame.app/Contents/Helpers/frame-defaults @GROUP@

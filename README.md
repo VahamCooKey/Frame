@@ -16,7 +16,7 @@ Windows and Ubuntu packages are available from **[Releases](../../releases/lates
 | Windows, without installing | `Frame-0.8.1-win-x64.zip` | Unzip it anywhere and open `frame.exe`. |
 | Ubuntu 26.04 (64-bit) | `frame_0.8.1_amd64.deb` | Open it in App Center, or run `sudo apt install ./frame_0.8.1_amd64.deb`. |
 
-**Apple Silicon Mac (preview).** Open `Frame-0.8.1-macOS-arm64.pkg` and follow the installer to add Frame to Applications. This preview installer is unsigned. The [macOS pull request](https://github.com/VahamCooKey/Frame/pull/1) links to the build checks. Successful macOS jobs provide the installer in the `Frame-macOS-arm64` artifact.
+**Apple Silicon Mac (preview).** Open `Frame-0.8.1-macOS-arm64.pkg` and follow the installer to add Frame to Applications. On the Installation Type screen, video associations are selected by default. Select audio as well to use Frame for both, or clear both to keep your current players. This preview installer is unsigned. The [macOS pull request](https://github.com/VahamCooKey/Frame/pull/1) links to the build checks. Successful macOS jobs provide the installer in the `Frame-macOS-arm64` artifact.
 
 Setup on Windows has one box to tick if you want Frame to open your video files. Music files are a separate choice. You can also right-click any video and pick **Open with → Frame**.
 

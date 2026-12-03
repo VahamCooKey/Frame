@@ -1,27 +1,10 @@
 #include "NativeWindowMac.h"
 
 #include <QQuickWindow>
-#import <AppKit/AppKit.h>
 
 NativeWindowMac::NativeWindowMac(QObject *parent)
     : NativeWindowBase(parent)
 {
-}
-
-void NativeWindowMac::attach(QQuickWindow *window)
-{
-    NativeWindowBase::attach(window);
-    if (!window)
-        return;
-
-    NSWindow *nativeWindow = reinterpret_cast<NSView *>(window->winId()).window;
-    // AppKit clips the entire titled window, including its OpenGL surface,
-    // and manages the corner transition when entering native fullscreen.
-    nativeWindow.styleMask |= NSWindowStyleMaskFullSizeContentView;
-    nativeWindow.titleVisibility = NSWindowTitleHidden;
-    nativeWindow.titlebarAppearsTransparent = YES;
-    for (NSWindowButton button : {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton})
-        [nativeWindow standardWindowButton:button].hidden = YES;
 }
 
 TitleBarLayout NativeWindowMac::titleBarLayout() const

@@ -9,8 +9,6 @@ class NativeWindowMac : public NativeWindowBase {
 public:
     explicit NativeWindowMac(QObject *parent = nullptr);
 
-    void attach(QQuickWindow *window) override;
-
     // Rule 2 (INativeWindow.h): macOS puts its window controls on the
     // leading edge, close-minimize-zoom order — the one place this class
     // must diverge from NativeWindowBase's Windows/Linux default.

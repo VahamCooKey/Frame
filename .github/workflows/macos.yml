@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           version="$(sed -n 's/^project(Frame VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
           pkg="dist/Frame-${version}-macOS-arm64.pkg"
-          sudo installer -pkg "$pkg" -target /
+          sudo installer -pkg "$pkg" -target / -applyChoiceChangesXML installer/macos/app-only.plist
           app=/Applications/Frame.app
           icon="$(/usr/libexec/PlistBuddy -c 'Print CFBundleIconFile' "$app/Contents/Info.plist")"
           test -s "$app/Contents/Resources/${icon%.icns}.icns"

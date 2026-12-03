@@ -245,7 +245,7 @@ Window {
     // produces a visible one-frame vertical bounce on a theater toggle.
     property bool theaterTransitioning: false
     // titleBar + the 72 px theater control band (OnScreenController.band).
-    readonly property real theaterChromeH: 40 + 72
+    readonly property real theaterChromeH: nativeTitleBar ? 72 : 40 + 72
     // The right-edge strip can summon the playlist. Its shared playback
     // idle clock handles dismissal. lastDrawerCloseMs lets
     // the summon strip tell a genuine hover apart from the hover flip a
@@ -281,7 +281,7 @@ Window {
     Connections {
         target: Player
         function onStateChanged() {
-            if (Player.state === root.statePlaying)
+            if (!root.nativeTitleBar && Player.state === root.statePlaying)
                 topBarTimer.restart()
         }
     }
@@ -560,10 +560,10 @@ Window {
             root.miniCorner = ""
     }
 
-    readonly property var baseFlags: Qt.Window | Qt.WindowMinMaxButtonsHint
-                                     | (Qt.platform.os === "osx" ? Qt.CustomizeWindowHint | Qt.WindowTitleHint
-                                                                  : Qt.FramelessWindowHint)
-    readonly property bool isFullscreen: savedGeo !== null
+    readonly property bool nativeTitleBar: Qt.platform.os === "osx"
+    readonly property var baseFlags: nativeTitleBar ? Qt.Window
+        : Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.FramelessWindowHint
+    readonly property bool isFullscreen: nativeTitleBar ? visibility === Window.FullScreen : savedGeo !== null
     property var savedGeo: null
     // When fullscreen last ended; the caption ignores a double-click that
     // straddles the exit (TitleBar.qml).
@@ -577,6 +577,13 @@ Window {
         const t0 = Date.now()
         if (!root.isFullscreen && root.miniPlayer)
             root.leaveMiniPlayer()
+        if (root.nativeTitleBar) {
+            if (!root.isFullscreen)
+                playlistDrawer.shown = false
+            root.visibility = root.isFullscreen ? Window.Windowed : Window.FullScreen
+            osd.showControlsNow()
+            return
+        }
         console.log("fullscreen: toggle requested, leaving =", root.isFullscreen)
         if (root.isFullscreen) {
             const restore = savedGeo
@@ -1186,7 +1193,7 @@ Window {
     }
 
     function summonTopBar() {
-        if (Date.now() - root.lastTopHideMs > 300) {
+        if (!root.nativeTitleBar && Date.now() - root.lastTopHideMs > 300) {
             root.topBarShown = true
             topBarTimer.restart()
         }
@@ -1204,6 +1211,7 @@ Window {
         // right corner — right under the window close button — was a dead
         // zone that revealed neither bar.
         height: 28
+        enabled: !root.nativeTitleBar
         // F34: the top edge summons ONLY the caption (its own clock); the
         // bottom edge summons ONLY the control bar.
         hoverEnabled: true
@@ -1454,14 +1462,15 @@ Window {
 
     DeferredTitleBar {
         id: titleBar
-        active: root.startupChromeReady
+        active: !root.nativeTitleBar && root.startupChromeReady
+        height: root.nativeTitleBar ? 0 : (Qt.platform.os === "windows" ? 32 : 40)
         z: 10
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         // F34: the caption has its own hover-peek clock (topBarShown),
         // independent of the OSD's. Theater pins it visible.
-        readonly property bool wanted: root.theaterLayout || root.topBarShown
+        readonly property bool wanted: !root.nativeTitleBar && (root.theaterLayout || root.topBarShown)
         // visible outlives `wanted` until the fade below has actually run:
         // binding it straight to `wanted` flipped the item off in the same
         // instant opacity went to 0, so the fade never rendered and

@@ -40,6 +40,8 @@ macdeployqt6 "$app" -qmldir="$repo/qml" -libpath="$prefix/lib" -no-codesign -no-
 # QML Image loads SVGs at runtime, so macdeployqt can miss this plugin.
 cp "$prefix/lib/qt6/plugins/imageformats/libqsvg.dylib" "$app/Contents/PlugIns/imageformats/"
 python3 "$support/finish-bundle.py" "$app" "$prefix"
+mkdir -p "$app/Contents/Helpers"
+xcrun swiftc -O "$repo/installer/macos/frame-defaults.swift" -o "$app/Contents/Helpers/frame-defaults"
 codesign --force --deep --sign - "$app"
 codesign --verify --strict --deep "$app"
 
@@ -62,10 +64,18 @@ pkg="Frame-$version-macOS-arm64.pkg"
 pkgbuild --analyze --root stage component.plist
 /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' component.plist
 pkgbuild --root stage --install-location /Applications --component-plist component.plist \
-    --ownership recommended --identifier com.vahamcookey.frame.pkg --version "$version" "$pkg"
+    --ownership recommended --identifier com.vahamcookey.frame.pkg --version "$version" Frame-app.pkg
+for group in video audio; do
+    mkdir "$group-scripts"
+    sed "s/@GROUP@/$group/g" "$repo/installer/macos/postinstall.in" > "$group-scripts/postinstall"
+    chmod 755 "$group-scripts/postinstall"
+    pkgbuild --nopayload --scripts "$group-scripts" --identifier "com.vahamcookey.frame.defaults.$group" \
+        --version "$version" "Frame-$group.pkg"
+done
+productbuild --distribution "$repo/installer/macos/Distribution.xml" --package-path . "$pkg"
 pkgutil --expand-full "$pkg" expanded
-[[ $(xmllint --xpath 'string(/pkg-info/@install-location)' expanded/PackageInfo) == /Applications ]]
-payload="$work/expanded/Payload/Frame.app"
+[[ $(xmllint --xpath 'string(/pkg-info/@install-location)' expanded/Frame-app.pkg/PackageInfo) == /Applications ]]
+payload="$work/expanded/Frame-app.pkg/Payload/Frame.app"
 codesign --verify --deep --strict "$payload"
 cmp "$payload/Contents/Resources/$icon" "$app/Contents/Resources/$icon"
 
