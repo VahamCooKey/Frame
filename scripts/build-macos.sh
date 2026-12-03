@@ -72,8 +72,11 @@ cmp "$payload/Contents/Resources/$icon" "$app/Contents/Resources/$icon"
 # Exercise the actual package payload with no toolchain on the search path.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin DYLD_PRINT_LIBRARIES=1 \
     "$payload/Contents/MacOS/Frame" --selftest "$repo/assets/test/sample.mkv" 2>playback.log || {
-        tail -50 playback.log >&2
-        exit 1
+        status=$?
+        # Qt sends the self-test result to Frame's file logger in test mode.
+        find "$HOME/.qttest" -type f -name frame.log -exec tail -n 120 {} \; >&2
+        grep -v '^dyld\[' playback.log | tail -50 >&2 || true
+        exit "$status"
     }
 if ! grep -F "$payload/Contents/PlugIns/imageformats/libqsvg.dylib" playback.log >/dev/null; then
     echo "Playback did not load the bundled SVG image decoder" >&2
