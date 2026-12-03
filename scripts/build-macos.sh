@@ -37,6 +37,8 @@ mkdir stage
 app="$work/stage/Frame.app"
 ditto frame-build/Frame.app "$app"
 macdeployqt6 "$app" -qmldir="$repo/qml" -libpath="$prefix/lib" -no-codesign -no-strip
+# QML Image loads SVGs at runtime, so macdeployqt can miss this plugin.
+cp "$prefix/lib/qt6/plugins/imageformats/libqsvg.dylib" "$app/Contents/PlugIns/imageformats/"
 python3 "$support/finish-bundle.py" "$app" "$prefix"
 codesign --force --deep --sign - "$app"
 codesign --verify --strict --deep "$app"
@@ -73,6 +75,10 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin DYLD_PRINT_LIBRARIES=1 \
         tail -50 playback.log >&2
         exit 1
     }
+if ! grep -F "$payload/Contents/PlugIns/imageformats/libqsvg.dylib" playback.log >/dev/null; then
+    echo "Playback did not load the bundled SVG image decoder" >&2
+    exit 1
+fi
 if grep -F "$prefix/" playback.log; then
     echo "Playback loaded a dependency outside Frame.app" >&2
     exit 1
