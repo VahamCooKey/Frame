@@ -701,7 +701,7 @@ int main(int argc, char *argv[])
                                  // needing a fallback glyph must not freeze
                                  // the window while every font is opened.
                              });
-                         });
+                         }, Qt::QueuedConnection);
         // Showing a QML ApplicationWindow during engine.load blocks this
         // thread on the first graphics setup.  Let the event loop present the
         // native frame first, then attach the deferred mpv surface.
@@ -778,8 +778,12 @@ int main(int argc, char *argv[])
         QObject::connect(readyTimer, &QTimer::timeout, &app,
                          [&, readyTimer, requireHwdec, audioPlaceholder, audioPlaceholderShown]() {
             auto *surface = window ? window->findChild<MpvRenderItem *>() : nullptr;
-            if (!surface || !surface->renderReady())
+            if (!surface)
                 return;
+            if (!surface->renderReady()) {
+                surface->update();
+                return;
+            }
             readyTimer->stop();
             // A previous run parked at EOF saved a resume point at the file
             // tail; the selftest must verify playback from a known state, so
@@ -807,9 +811,13 @@ int main(int argc, char *argv[])
                 QCoreApplication::exit(pass ? 0 : 4);
             });
         });
-        QTimer::singleShot(15000, readyTimer, [readyTimer] {
+        QTimer::singleShot(15000, readyTimer, [readyTimer, window, &player] {
             if (readyTimer->isActive()) {
-                qWarning("SELFTEST FAIL: video surface did not initialize within 15 seconds");
+                auto *surface = window ? window->findChild<MpvRenderItem *>() : nullptr;
+                qWarning() << "SELFTEST FAIL: video surface initialization timed out"
+                           << "exposed" << (window && window->isExposed())
+                           << "surface" << surface << "mpv initialized" << bool(player.handle())
+                           << "player error" << player.lastError();
                 QCoreApplication::exit(4);
             }
         });
