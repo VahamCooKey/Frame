@@ -98,6 +98,7 @@ class PlayerController : public QObject {
     Q_PROPERTY(double estimatedVfFps READ estimatedVfFps NOTIFY estimatedVfFpsChanged)
 
 public:
+    static QString defaultInputConfPath();
     enum class State { Idle, Loading, Buffering, Playing, Paused, Seeking, Error };
     Q_ENUM(State)
 
@@ -340,7 +341,6 @@ private:
     void clearPlaybackError();
     void reportPlaybackError(const QString &path);
     QString fileForPlaylistEntry(qint64 id) const;
-    QString defaultInputConfPath() const;
     QString userInputConfPath() const;
     void applyTrackPreferences();
     void rememberChangedTracks();

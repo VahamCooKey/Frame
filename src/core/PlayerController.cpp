@@ -226,9 +226,13 @@ PlayerController::~PlayerController()
     }
 }
 
-QString PlayerController::defaultInputConfPath() const
+QString PlayerController::defaultInputConfPath()
 {
+#ifdef Q_OS_MACOS
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/input.conf");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/input.conf");
+#endif
 }
 
 QString PlayerController::userInputConfPath() const

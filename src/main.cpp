@@ -11,6 +11,7 @@
 #include <QIcon>
 #include <QQuickImageProvider>
 #include <QQuickWindow>
+#include <QSurfaceFormat>
 #include "core/FileLogger.h"
 #include <QScopeGuard>
 #include <QSettings>
@@ -160,6 +161,12 @@ void migrateSettingsFromGDPlayer()
 int main(int argc, char *argv[])
 {
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+#ifdef Q_OS_MACOS
+    QSurfaceFormat format = QSurfaceFormat::defaultFormat();
+    format.setVersion(4, 1);
+    format.setProfile(QSurfaceFormat::CoreProfile);
+    QSurfaceFormat::setDefaultFormat(format);
+#endif
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
 
     // BUG-3 / F44 residual. Qt's DEFAULT Windows font database is the
@@ -371,7 +378,7 @@ int main(int argc, char *argv[])
     const QString userConf = QDir::cleanPath(
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
         + QStringLiteral("/../input.conf"));
-    QStringList menuFiles{QCoreApplication::applicationDirPath() + QStringLiteral("/input.conf")};
+    QStringList menuFiles{PlayerController::defaultInputConfPath()};
     if (QFile::exists(userConf))
         menuFiles.append(userConf);
     menus.watchFiles(menuFiles);

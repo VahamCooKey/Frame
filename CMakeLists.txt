@@ -19,12 +19,10 @@ if(WIN32)
     set(FRAME_PLATFORM_SOURCES src/platform/NativeWindowWin32.cpp src/platform/WindowsMediaSession.cpp)
     set(FRAME_PLATFORM_LIBS dwmapi ole32 uuid windowsapp)
 elseif(APPLE)
-    # UNVERIFIED (notes/cross-platform-plan.md): written against the Qt API,
-    # never built — no macOS toolchain on this machine. Plain C++ for now;
-    # becomes a .mm file when the real-traffic-lights/reduceMotion work
-    # (plan §4.3, §1.3) needs Objective-C++.
-    set(FRAME_PLATFORM_SOURCES src/platform/NativeWindowMac.cpp)
-    set(FRAME_PLATFORM_LIBS "")
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(FRAME_PLATFORM_SOURCES src/platform/NativeWindowMac.mm)
+    set(FRAME_PLATFORM_LIBS "-framework AppKit")
 else()
     # UNVERIFIED (notes/cross-platform-plan.md): same caveat, Linux/X11+Wayland.
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
@@ -63,6 +61,20 @@ set(FRAME_SOURCES
 )
 
 qt_add_executable(frame WIN32 ${FRAME_SOURCES})
+if(APPLE)
+    set(frame_artwork "${CMAKE_CURRENT_SOURCE_DIR}/assets/branding/concepts/frame-player-icon-v1.svg")
+    set(frame_icon "${CMAKE_CURRENT_BINARY_DIR}/Frame.icns")
+    add_custom_command(OUTPUT "${frame_icon}"
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/macos/make-icon.sh" "${frame_artwork}" "${frame_icon}"
+        DEPENDS "${frame_artwork}" scripts/macos/make-icon.sh VERBATIM)
+    set_source_files_properties("${frame_icon}" assets/input.conf PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(frame PRIVATE "${frame_icon}" assets/input.conf)
+    set_target_properties(frame PROPERTIES MACOSX_BUNDLE_ICON_FILE Frame.icns MACOSX_BUNDLE TRUE OUTPUT_NAME Frame
+        MACOSX_BUNDLE_BUNDLE_NAME Frame
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.vahamcookey.frame"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}")
+endif()
 target_include_directories(frame PRIVATE src src/core src/input src/platform)
 # Single version source: project() above feeds main.cpp and the .rc.
 target_compile_definitions(frame PRIVATE FRAME_VERSION="${PROJECT_VERSION}")
@@ -78,11 +90,13 @@ if(WIN32)
         IMPORTED_IMPLIB              "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mpv/libmpv-2.lib"
         INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mpv/include"
     )
+elseif(APPLE)
+    find_path(MPV_INCLUDE_DIR NAMES mpv/client.h REQUIRED)
+    find_library(MPV_LIBRARY NAMES mpv REQUIRED)
+    add_library(mpv SHARED IMPORTED)
+    set_target_properties(mpv PROPERTIES IMPORTED_LOCATION "${MPV_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${MPV_INCLUDE_DIR}")
 else()
-    # UNVERIFIED (plan §3): libmpv is packaged everywhere on Linux
-    # (pkg-config `mpv`); Homebrew ships it on macOS too, though a shipped
-    # bundle there eventually needs @rpath fixups (plan §3, "S-M") that this
-    # does not attempt. Never resolved on this machine — no pkg-config here.
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
     add_library(mpv ALIAS PkgConfig::MPV)
@@ -262,8 +276,8 @@ if(WIN32)
                 --no-translations "$<TARGET_FILE:frame>"
         VERBATIM
     )
-else()
-    # macdeployqt / linuxdeploy packaging is plan §4.6 — not wired up yet.
+elseif(NOT APPLE)
+    # linuxdeploy packaging is plan §4.6 — not wired up yet.
     # libmpv comes from the system package on these platforms, so there is
     # nothing to copy for it; input.conf still needs to sit next to the
     # binary for a dev build to run at all.

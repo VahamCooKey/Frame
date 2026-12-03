@@ -1,16 +1,6 @@
 // CONTRACT v1 — owned by lead. Amend via CONTRACTS.md only.
 // v1: amendment A27 — cross-platform Phase 1 stub.
 //
-// Deliberately plain C++ for now (no Objective-C++, no AppKit link). The
-// traffic-light decision in notes/cross-platform-plan.md §1.3 is still open:
-// this class draws our own caption buttons (NativeWindowBase's default
-// trailing layout, overridden below to leading/close-minimize-maximize
-// order) rather than real NSWindow buttons. Real traffic lights, real
-// reduce-motion, and native dialogs all mean converting this to a .mm file
-// — tracked in the plan, not attempted here.
-//
-// UNVERIFIED: written against the Qt API and the plan, not compiled or run
-// — this machine has no macOS toolchain.
 #pragma once
 #include "NativeWindowBase.h"
 
@@ -18,6 +8,8 @@ class NativeWindowMac : public NativeWindowBase {
     Q_OBJECT
 public:
     explicit NativeWindowMac(QObject *parent = nullptr);
+
+    void attach(QQuickWindow *window) override;
 
     // Rule 2 (INativeWindow.h): macOS puts its window controls on the
     // leading edge, close-minimize-zoom order — the one place this class

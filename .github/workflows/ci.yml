@@ -10,6 +10,9 @@ permissions:
   contents: read
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   linux:
     name: Ubuntu 26.04 build, tests, and playback
     runs-on: ubuntu-24.04

@@ -24,3 +24,4 @@ Saved/
 
 # Recoverable local cleanup archives
 .local-archive/
+/dist/

@@ -560,7 +560,9 @@ Window {
             root.miniCorner = ""
     }
 
-    readonly property var baseFlags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint
+    readonly property var baseFlags: Qt.Window | Qt.WindowMinMaxButtonsHint
+                                     | (Qt.platform.os === "osx" ? Qt.CustomizeWindowHint | Qt.WindowTitleHint
+                                                                  : Qt.FramelessWindowHint)
     readonly property bool isFullscreen: savedGeo !== null
     property var savedGeo: null
     // When fullscreen last ended; the caption ignores a double-click that
