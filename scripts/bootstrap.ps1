@@ -37,9 +37,9 @@ if (Test-Path -LiteralPath $qtQmake) {
 
 # --- libmpv (zhongfly/mpv-winbuild dev drop) ---
 # Includes mpv 4dfee616: fixes Windows shutdown after audio-device enumeration.
-$mpvAssetName = "mpv-dev-x86_64-20261024-git-a39482e7a5.7z"
-$mpvTag = "2026-10-24-a39482e7a5"
-$mpvAssetSha256 = "ac90762775ffe0257e4fff8b4116d8b104620dd628ed70899e84e223c4cff5c0"
+$mpvAssetName = "mpv-dev-x86_64-20261203-git-6a98198312.7z"
+$mpvTag = "2026-12-03-6a98198312"
+$mpvAssetSha256 = "6d1d1b7c2cc6620735cd486ece0f217517bc20b18bcd0b93a4af339f8333ce05"
 $mpvPinnedInstall = $false
 
 if ($RefreshMpv -or -not (Test-Path -LiteralPath $mpvDll)) {

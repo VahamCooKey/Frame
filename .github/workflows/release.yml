@@ -14,6 +14,9 @@ permissions:
   contents: write
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   windows:
     runs-on: windows-2022
     steps:
@@ -142,7 +145,7 @@ jobs:
 
   publish:
     if: (github.event_name == 'push' && github.ref_type == 'tag') || inputs.publish == true
-    needs: [windows, linux]
+    needs: [windows, linux, macos]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

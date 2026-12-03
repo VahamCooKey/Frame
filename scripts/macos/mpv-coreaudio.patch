@@ -1,0 +1,10 @@
+diff --git a/meson.build b/meson.build
+index b15f310..db229a8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -880,2 +880,5 @@ endif
+ if features['audiounit'] or features['coreaudio'] or features['avfoundation']
++    if not features['cocoa']
++        sources += files('osdep/utils-mac.c')
++    endif
+     sources += files('audio/out/ao_coreaudio_chmap.c',

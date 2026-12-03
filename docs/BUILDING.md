@@ -43,6 +43,10 @@ bash scripts/package-deb.sh build-linux
 The `.deb` launcher selects this library only for Frame; system audio services
 remain unchanged. See [the diagnosis and verification](audits/2026-11-12-linux-audio-hang.md).
 
+## Apple Silicon macOS
+
+Run `bash scripts/build-macos.sh` in a GUI session with the Apple command-line developer tools installed. The script fetches pinned dependencies, builds libmpv and Frame, packages the app, and tests playback from the extracted installer payload. Find the package in `dist/`. See [cross-platform compatibility notes](CROSS-PLATFORM.md) for installer choices, rendering support and regression checks.
+
 ## Tests
 
 Linux desktop integration uses Qt D-Bus, included by `qt6-base-dev`; packages
@@ -54,4 +58,4 @@ window/media-control and rendered-video checks; those need a desktop session.
 
 ## Release packages
 
-Push a version tag such as `v0.8.1` to build the Windows setup and portable ZIP, and the Ubuntu `.deb`. GitHub Actions attaches those files to a GitHub Release.
+Push a version tag such as `v0.8.1` to build the Windows setup and portable ZIP, the Ubuntu `.deb`, and the Apple Silicon macOS installer. GitHub Actions attaches those files to a GitHub Release.
