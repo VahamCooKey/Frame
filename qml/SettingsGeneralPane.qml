@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 
 Column {
     id: root
@@ -6,6 +7,8 @@ Column {
     property string preferenceKey: "general/screenshotDirectory"
     property string screenshotDir: Settings.value(preferenceKey)
     function refreshPreference() { screenshotDir = Settings.value(preferenceKey) }
+
+    UpdatePreferences {}
 
     SettingGroup {
         title: "Continue watching"
@@ -34,7 +37,7 @@ Column {
         }
         SettingRow {
             label: "Open videos in this window"
-            description: "A video opened while Frame is running plays here instead of in a new window. Takes effect on the next launch."
+            description: "Reuse a player containing media when you open another file from your desktop."
             SettingToggle {
                 property string preferenceKey: "general/singleInstance"
                 checked: Settings.flag(preferenceKey)
@@ -106,15 +109,7 @@ Column {
                 spacing: 8
                 FlatButton {
                     label: "Choose folder…"
-                    onActivated: {
-                        var folder = ""
-                        if (typeof Native !== "undefined" && Native.openFolderDialog)
-                            folder = Native.openFolderDialog()
-                        if (folder !== "") {
-                            root.screenshotDir = folder
-                            Settings.setValue("general/screenshotDirectory", folder)
-                        }
-                    }
+                    onActivated: root.Window.window.openScreenshotDirectoryPicker()
                 }
                 FlatButton {
                     label: "Use default"

@@ -51,6 +51,7 @@ public:
     QString openShaderFileDialog() const override;
     QString openSubtitleFileDialog() const override;
     QString openFolderDialog() const override;
+    void cancelFileDialog() override;
 
     // Reflects Windows "Animation effects" (Settings > Accessibility >
     // Visual effects). QML drives its UI animation durations from this;

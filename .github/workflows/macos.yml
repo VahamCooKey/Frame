@@ -30,6 +30,65 @@ jobs:
           codesign --verify --deep --strict "$app"
           exe="$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app/Contents/Info.plist")"
           "$app/Contents/MacOS/$exe" --selftest assets/test/sample.mkv
+      - name: Verify installer update choices
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^project(Frame VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          pkg="dist/Frame-${version}-macOS-arm64.pkg"
+          settings="$HOME/.config/Frame/Frame.ini"
+          test "$(stat -f %u /dev/console)" = "$(id -u)"
+          if test -f "$settings" && grep -Eq '^updates\\(mode|frequency)=' "$settings"; then
+            echo 'App-only installation unexpectedly wrote an update preference' >&2
+            exit 1
+          fi
+
+          install_with_choices() {
+            local choices="$RUNNER_TEMP/frame-update-choices.plist"
+            python3 - "$choices" "$@" <<'PY'
+          import plistlib
+          import sys
+
+          with open('installer/macos/app-only.plist', 'rb') as source:
+              choices = plistlib.load(source)
+          choices.extend(dict(choiceIdentifier=choice, choiceAttribute='selected', attributeSetting=1)
+                         for choice in sys.argv[2:])
+          with open(sys.argv[1], 'wb') as output:
+              plistlib.dump(choices, output)
+          PY
+            sudo installer -pkg "$pkg" -target / -applyChoiceChangesXML "$choices"
+          }
+
+          check_preferences() {
+            test -O "$settings"
+            grep -Fx "updates\\mode=$1" "$settings"
+            grep -Fx "updates\\frequency=$2" "$settings"
+          }
+
+          install_with_choices updatesOffline updatesMonthly
+          check_preferences offline monthly
+          cp "$settings" "$RUNNER_TEMP/frame-preferences-before-reinstall.ini"
+          install_with_choices
+          cmp "$RUNNER_TEMP/frame-preferences-before-reinstall.ini" "$settings"
+          install_with_choices updatesNotify
+          check_preferences notify monthly
+          install_with_choices updatesWeekly
+          check_preferences notify weekly
+          install_with_choices updatesAutomatic updatesDaily
+          check_preferences automatic daily
+      - name: Verify update choices without a console login
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(mktemp -d)"
+          for args in 'offline keep' 'keep monthly'; do
+            sed "s|@COMMAND@|MacOS/Frame --installer-updates $args|" installer/macos/postinstall.in > "$target/postinstall"
+            /bin/sh "$target/postinstall" pkg / "$target"
+          done
+          file="$target/Library/Preferences/com.vahamcookey.frame.updates.ini"
+          grep -Fx mode=offline "$file"
+          grep -Fx frequency=monthly "$file"
+          test "$(stat -f %Lp "$file")" = 644
       - uses: actions/upload-artifact@v4
         with:
           name: Frame-macOS-arm64

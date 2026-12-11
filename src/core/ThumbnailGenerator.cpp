@@ -1,4 +1,5 @@
 #include "core/ThumbnailGenerator.h"
+#include "core/OfflineMedia.h"
 
 #include <QDir>
 #include <QCryptographicHash>
@@ -362,10 +363,16 @@ public:
     }
 
 public slots:
+    void setOffline(bool offline)
+    {
+        shutdown();
+        m_offline = offline;
+    }
+
     void inspectMetadata(quint64 generation, const QString &path)
     {
         const CaptureCancellation cancel{m_shutdown, m_generation, generation};
-        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : m_lookup(path);
+        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : metadataFor(path);
         if (!m_shutdown)
             emit metadataReady(generation, path, metadata);
     }
@@ -377,7 +384,7 @@ public slots:
         QElapsedTimer elapsed;
         elapsed.start();
         const CaptureCancellation cancel{m_shutdown, m_generation, generation};
-        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : m_lookup(localPath);
+        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : metadataFor(localPath);
         QImage image;
         bool seekIssued = false;
         bool retryBlocked = false;
@@ -419,7 +426,7 @@ public slots:
                          const ThumbnailMetadata &capturedMetadata, const QImage &image)
     {
         const CaptureCancellation cancel{m_shutdown, m_generation, generation};
-        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : m_lookup(localPath);
+        const auto metadata = cancel.cancelled() ? ThumbnailMetadata() : metadataFor(localPath);
         const bool cancelled = cancel.cancelled();
         const bool replaced = metadata != capturedMetadata;
         if (!cancelled && replaced)
@@ -452,6 +459,14 @@ signals:
                           bool cancelled, bool replaced);
 
 private:
+    ThumbnailMetadata metadataFor(const QString &path) const
+    {
+        if (!m_offline) return m_lookup(path);
+        const QString local = OfflineMedia::localPath(path);
+        return local.isEmpty() ? ThumbnailMetadata{} : m_lookup(local);
+    }
+
+    bool m_offline = false;
     void stopMedia()
     {
         if (m_mpv) {
@@ -523,7 +538,7 @@ private:
         mpv_set_option_string(m_mpv, "osd-font-provider", "none");
         mpv_set_option_string(m_mpv, "sub-auto", "no");
 
-        if (mpv_initialize(m_mpv) < 0) {
+        if ((m_offline && !OfflineMedia::restrictDecoder(m_mpv, false)) || mpv_initialize(m_mpv) < 0) {
             mpv_terminate_destroy(m_mpv);
             m_mpv = nullptr;
             return false;
@@ -787,6 +802,17 @@ bool ThumbnailGenerator::requestPoster(const QString &filePath)
     m_trailing = CaptureRequest{filePath, *path, key, -1.0, kPosterDimension, m_generation, true, cacheOnly};
     startNextWork();
     return true;
+}
+
+void ThumbnailGenerator::setOffline(bool offline)
+{
+    if (m_offline == offline) return;
+    m_offline = offline;
+    clear();
+    m_metadata.clear();
+    auto *worker = static_cast<ThumbnailWorker *>(m_worker);
+    QMetaObject::invokeMethod(worker, [worker, offline] { worker->setOffline(offline); },
+                              Qt::BlockingQueuedConnection);
 }
 
 void ThumbnailGenerator::clear()

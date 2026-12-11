@@ -20,6 +20,8 @@ Windows and Ubuntu packages are available from **[Releases](../../releases/lates
 
 Setup on Windows has one box to tick if you want Frame to open your video files. Music files are a separate choice. You can also right-click any video and pick **Open with → Frame**.
 
+The 0.9.0 preview adds update settings to the installer. On Ubuntu, use the interactive terminal install to see both questions. Package frontends that run unattended use the defaults. You can change the choices later in Frame.
+
 ## One key for each thing
 
 Frame binds every action to a key. Most take a single press:
@@ -78,6 +80,8 @@ Chapters show as small marks on the progress bar. **Ctrl + H** lists them by nam
 
 Open one video and Frame queues up the rest of the folder. Press **P** to see what's next. Drag to reorder, search a long list, or drop more files on the window.
 
+Opening a file from Explorer, Finder or your Linux file manager reuses an empty Frame window. If your player already has a video open, even paused, the next video opens in its own window. Selecting several files together opens one playlist. To send files to the current player, enable **Open videos in this window** in **Settings → General**. Open and drag-and-drop inside a player use that window.
+
 ![The playlist showing the queued videos with previews](docs/images/playlist.jpg)
 
 ### Theater layout
@@ -132,14 +136,22 @@ Files that open in Frame get their own icons. Videos are blue, teal or violet wi
 
 - Close a film halfway and it reopens at the same spot. Frame saves your place as you watch, so a crash won't lose it.
 - When a video ends, the next one in the playlist starts.
-- Opening another video while Frame is running plays it in the same window. Settings can turn that off.
+- Open a video from Explorer, Finder or your Linux file manager while another video is playing or paused. It opens in a separate window. A selection of files opens together as one playlist. To reuse the current player, enable **Open videos in this window** in Settings.
 - Your screen stays awake while a video plays.
 - Paste a video's web address and Frame streams it.
 - The window comes back at the size and position you left it.
 
 ## Updates
 
-Right-click the picture and choose **Check for updates**. Frame checks only when you ask.
+Choose an update mode and a check frequency during installation. A fresh install starts with **Automatic** and **Daily**. You can change either choice later under **Settings → General → Updates**. The Windows portable ZIP starts with the same defaults.
+
+| Mode | What Frame does |
+|---|---|
+| **Automatic updates** (default) | Downloads a compatible installer in the background and verifies its SHA-256 digest. At the next startup, before you play a video, choose **Install now** or **Remind me later**. |
+| **Notify me** | Checks for releases and asks before downloading. Choose **Download now**, **Remind me in 1 day**, or **Stay silent for this version**. If you leave the notice alone, your video starts and Frame waits at least a day before asking again. |
+| **Fully offline** | Disables online checks, downloads, external links and streaming. You can still play files stored on your device. |
+
+Daily, weekly and monthly checks use GitHub Releases. In either online mode, **Check now** in Settings runs a manual check. Frame keeps notices out of active playback, including when another player window is paused.
 
 ## Contact and help
 

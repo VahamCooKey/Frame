@@ -32,7 +32,8 @@ mv -f "$prefix/lib/frame-libmpv.tmp" "$prefix/lib/libmpv.2.dylib"
 
 cmake -S "$repo" -B frame-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_PREFIX_PATH="$prefix"
-cmake --build frame-build --target frame --parallel "$jobs"
+cmake --build frame-build --target frame test_releasechecker test_updatehandoff test_singleinstance --parallel "$jobs"
+ctest --test-dir frame-build --output-on-failure -R '^test_(releasechecker|updatehandoff|singleinstance)$'
 mkdir stage
 app="$work/stage/Frame.app"
 ditto frame-build/Frame.app "$app"
@@ -65,12 +66,22 @@ pkgbuild --analyze --root stage component.plist
 /usr/libexec/PlistBuddy -c 'Set :0:BundleIsRelocatable false' component.plist
 pkgbuild --root stage --install-location /Applications --component-plist component.plist \
     --ownership recommended --identifier com.vahamcookey.frame.pkg --version "$version" Frame-app.pkg
+build_choice_package() {
+    local name="$1" identifier="$2" command="$3"
+    mkdir "$name-scripts"
+    sed "s|@COMMAND@|$command|" "$repo/installer/macos/postinstall.in" > "$name-scripts/postinstall"
+    chmod 755 "$name-scripts/postinstall"
+    pkgbuild --nopayload --scripts "$name-scripts" --identifier "com.vahamcookey.frame.$identifier" \
+        --version "$version" "Frame-$name.pkg"
+}
 for group in video audio; do
-    mkdir "$group-scripts"
-    sed "s/@GROUP@/$group/g" "$repo/installer/macos/postinstall.in" > "$group-scripts/postinstall"
-    chmod 755 "$group-scripts/postinstall"
-    pkgbuild --nopayload --scripts "$group-scripts" --identifier "com.vahamcookey.frame.defaults.$group" \
-        --version "$version" "Frame-$group.pkg"
+    build_choice_package "$group" "defaults.$group" "Helpers/frame-defaults $group"
+done
+for mode in automatic notify offline; do
+    build_choice_package "updates-$mode" "updates.$mode" "MacOS/Frame --installer-updates $mode keep"
+done
+for frequency in daily weekly monthly; do
+    build_choice_package "updates-$frequency" "updates.$frequency" "MacOS/Frame --installer-updates keep $frequency"
 done
 productbuild --distribution "$repo/installer/macos/Distribution.xml" --package-path . "$pkg"
 pkgutil --expand-full "$pkg" expanded

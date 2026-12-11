@@ -51,6 +51,30 @@ FocusScope {
 
     readonly property bool compact: width < 700
     readonly property real sideMargin: compact ? 16 : 28
+
+    // Narrow windows (portrait video, small windows). The button row gives
+    // way in two steps rather than overlapping: first the volume slider
+    // folds into a vertical popover on the volume button, then the time
+    // moves out of the row to sit centred above the seek bar.
+    readonly property real buttonPitch: (compact ? 34 : 42) + (compact ? 0 : 6)
+    readonly property int leftButtonCount: (Playlist.totalCount > 1 ? 3 : 1) + 3
+    readonly property real leftButtonsWidth: leftButtonCount * buttonPitch
+    readonly property real inlineSliderWidth: 88 + (compact ? 0 : 6)
+    // Widest the label gets for this file, so the layout does not flip as
+    // the clock runs.
+    readonly property string widestTime: (timeDisplayMode === 1 ? "-" : "")
+        + (timeDisplayMode === 2 ? formatTimecode(Player.duration) : formatTime(Player.duration))
+        + " / " + formatTime(Player.duration)
+    TextMetrics {
+        id: timeMetrics
+        font.family: Fonts.ui
+        font.pixelSize: osd.compact ? 12 : 13
+        text: osd.widestTime
+    }
+    readonly property real inlineTimeWidth: Math.ceil(timeMetrics.advanceWidth) + (compact ? 6 : 12)
+    readonly property real rowRoom: width - 2 * (sideMargin - 6) - rightCluster.width - 16
+    readonly property bool sliderInline: leftButtonsWidth + inlineSliderWidth + inlineTimeWidth <= rowRoom
+    readonly property bool timeStacked: !sliderInline && leftButtonsWidth + inlineTimeWidth > rowRoom
     // Theater gives the controls their own 72 px band below the picture
     // (24 timeline + 42 buttons + 6), drawn on the window colour instead of
     // a scrim over the video.
@@ -133,6 +157,7 @@ FocusScope {
             trackMenuLoader.item.close()
         }
         if (chapterMenuLoader.item) chapterMenuLoader.item.close()
+        volumePopup.open = false
         shown = false
         lastAutoHide = Date.now()
         hidden()
@@ -315,15 +340,21 @@ FocusScope {
     function hasOpenPopup() {
         return (trackMenuLoader.item && trackMenuLoader.item.visible)
             || (chapterMenuLoader.item && chapterMenuLoader.item.visible)
+            || volumePopup.open
     }
 
     function closePopups() {
         if (trackMenuLoader.item) trackMenuLoader.item.close()
         if (chapterMenuLoader.item) chapterMenuLoader.item.close()
+        volumePopup.open = false
     }
 
     function setVolumeFromX(x, w) {
         Player.setVolume(Math.max(0, Math.min(130, x / w * 130)))
+    }
+
+    function setVolumeFromY(y, h) {
+        Player.setVolume(Math.max(0, Math.min(130, (1 - y / h) * 130)))
     }
 
     // Send one immediate frame, then always send a trailing request for the
@@ -469,6 +500,7 @@ FocusScope {
 
     function showMenu(type, entries, setter, canGoBack) {
         if (chapterMenuLoader.item) chapterMenuLoader.item.close()
+        volumePopup.open = false
         trackMenuLoader.preparing = false
         trackMenuType = type
         trackMenuLoader.pendingEntries = entries
@@ -592,8 +624,8 @@ FocusScope {
 
     Text {
         anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: timeline.top
-        anchors.bottomMargin: 8
+        anchors.bottom: osd.timeStacked ? stackedTime.top : timeline.top
+        anchors.bottomMargin: osd.timeStacked ? 4 : 8
         visible: Player.state === osd.stateLoading || Player.state === osd.stateBuffering || Player.eofReached
         text: Player.eofReached ? "Ended \u00b7 Play to restart"
               : Player.state === osd.stateBuffering ? "Buffering " + Player.cacheBuffering + "%" : "Loading…"
@@ -798,6 +830,8 @@ FocusScope {
 
     Item {
         id: bar
+        // Above the stacked time so the volume popover covers it.
+        z: volumePopup.open ? 5 : 0
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -872,12 +906,156 @@ FocusScope {
                     id: muteButton
                     iconSource: Player.isMuted || Player.volume === 0
                                 ? "qrc:/assets/icons/volume-muted.svg" : "qrc:/assets/icons/volume.svg"
-                    accessibleName: Player.isMuted ? "Unmute" : "Mute"
-                    shortcutCommand: "cycle mute"
-                    tooltipHints: [{ label: accessibleName, command: shortcutCommand },
-                                   { label: "Volume", command: "add volume 5" },
-                                   { label: "", command: "add volume -5" }]
-                    onActivated: Player.setMuted(!Player.isMuted)
+                    accessibleName: osd.sliderInline ? (Player.isMuted ? "Unmute" : "Mute") : "Volume"
+                    shortcutCommand: osd.sliderInline ? "cycle mute" : "add volume 5"
+                    tooltipEnabled: !volumePopup.open
+                    tooltipHints: osd.sliderInline
+                        ? [{ label: accessibleName, command: shortcutCommand },
+                           { label: "Volume", command: "add volume 5" },
+                           { label: "", command: "add volume -5" }]
+                        : [{ label: "Volume", command: "add volume 5" },
+                           { label: "", command: "add volume -5" },
+                           { label: "Mute", command: "cycle mute" }]
+                    active: volumePopup.open
+                    onActivated: {
+                        if (osd.sliderInline) {
+                            Player.setMuted(!Player.isMuted)
+                        } else if (volumePopup.open) {
+                            volumePopup.open = false
+                        } else {
+                            if (trackMenuLoader.item) trackMenuLoader.item.close()
+                            if (chapterMenuLoader.item) chapterMenuLoader.item.close()
+                            volumePopup.open = true
+                            volumeTrack.forceActiveFocus()
+                            osd.showControlsNow()
+                        }
+                    }
+                }
+
+                // Vertical volume popover, used when the row has no room
+                // for the inline slider.
+                Rectangle {
+                    id: volumePopup
+                    objectName: "volumePopover"
+                    property bool open: false
+                    onOpenChanged: if (open) volumeIdle.restart()
+                    z: 40
+                    visible: open && !osd.sliderInline
+                    anchors.bottom: muteButton.top
+                    anchors.bottomMargin: 10
+                    anchors.horizontalCenter: muteButton.horizontalCenter
+                    width: 48
+                    height: 184
+                    radius: 8
+                    color: Colors.surface
+                    border.color: Colors.menuBorder
+                    border.width: 1
+                    // Swallow clicks on the plate so they never reach the video.
+                    MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: wheel => wheel.accepted = true }
+                    HoverHandler { id: volumePopupHover }
+                    Timer {
+                        id: volumeIdle
+                        interval: 2500
+                        onTriggered: {
+                            if (volumePopupHover.hovered || muteButton.hovered || volumeTrackArea.pressed) restart()
+                            else volumePopup.open = false
+                        }
+                    }
+                    Text {
+                        id: volumePercent
+                        anchors.top: parent.top
+                        anchors.topMargin: 10
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: Math.round(Player.volume) + ""
+                        color: Player.isMuted ? osd.cTextDim : osd.cText
+                        font.family: Fonts.ui
+                        font.pixelSize: 12
+                        font.features: { "tnum": 1 }
+                    }
+                    Item {
+                        id: volumeTrack
+                        objectName: "volumePopoverSlider"
+                        anchors.top: volumePercent.bottom
+                        anchors.topMargin: 8
+                        anchors.bottom: popupMute.top
+                        anchors.bottomMargin: 6
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: 32
+                        activeFocusOnTab: volumePopup.visible
+                        readonly property bool playerControl: true
+                        readonly property real frac: Math.max(0, Math.min(1, Player.volume / 130))
+                        Accessible.role: Accessible.Slider
+                        Accessible.name: "Volume"
+                        Accessible.description: Math.round(Player.volume) + "%"
+                        Accessible.onIncreaseAction: Player.setVolume(Math.min(130, Player.volume + 5))
+                        Accessible.onDecreaseAction: Player.setVolume(Math.max(0, Player.volume - 5))
+                        Keys.onUpPressed: { Player.setVolume(Math.min(130, Player.volume + 5)); volumeIdle.restart() }
+                        Keys.onDownPressed: { Player.setVolume(Math.max(0, Player.volume - 5)); volumeIdle.restart() }
+                        Keys.onEscapePressed: { volumePopup.open = false; muteButton.forceActiveFocus() }
+                        Rectangle {
+                            id: vTrack
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            anchors.topMargin: 5
+                            anchors.bottomMargin: 5
+                            width: 4
+                            radius: 2
+                            color: "#4DFFFFFF"
+                            Rectangle {
+                                anchors.bottom: parent.bottom
+                                width: parent.width
+                                height: volumeTrack.frac * parent.height
+                                radius: 2
+                                color: Player.isMuted ? osd.cTextDim : osd.cText
+                            }
+                        }
+                        Rectangle {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            y: vTrack.y + (1 - volumeTrack.frac) * vTrack.height - height / 2
+                            width: 12
+                            height: 12
+                            radius: 6
+                            color: osd.cText
+                        }
+                        MouseArea {
+                            id: volumeTrackArea
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            preventStealing: true
+                            onPressed: mouse => {
+                                osd.setVolumeFromY(mouse.y - vTrack.y, vTrack.height)
+                                Player.setMuted(false)
+                                volumeIdle.restart()
+                            }
+                            onPositionChanged: mouse => {
+                                if (pressed) osd.setVolumeFromY(mouse.y - vTrack.y, vTrack.height)
+                                volumeIdle.restart()
+                            }
+                            onWheel: wheel => {
+                                Player.setVolume(Math.max(0, Math.min(130, Player.volume + (wheel.angleDelta.y > 0 ? 5 : -5))))
+                                volumeIdle.restart()
+                            }
+                        }
+                    }
+                    IconButton {
+                        id: popupMute
+                        objectName: "volumePopoverMute"
+                        anchors.bottom: parent.bottom
+                        anchors.bottomMargin: 4
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: 40
+                        height: 32
+                        iconSize: 18
+                        hoverColor: osd.cHover
+                        idleIconOpacity: 1.0
+                        activeUnderline: false
+                        iconSource: Player.isMuted || Player.volume === 0
+                                    ? "qrc:/assets/icons/volume-muted.svg" : "qrc:/assets/icons/volume.svg"
+                        accessibleName: Player.isMuted ? "Unmute" : "Mute"
+                        shortcutCommand: "cycle mute"
+                        onActivated: { Player.setMuted(!Player.isMuted); volumeIdle.restart() }
+                    }
                 }
                 Item {
                     id: volumeSlider
@@ -885,7 +1063,7 @@ FocusScope {
                     anchors.leftMargin: 4
                     width: 80
                     height: 42
-                    visible: !osd.compact
+                    visible: osd.sliderInline
                     activeFocusOnTab: visible
                     readonly property bool playerControl: true
                     readonly property real frac: Math.max(0, Math.min(1, Player.volume / 130))
@@ -931,6 +1109,7 @@ FocusScope {
             Text {
                 id: timeLabel
                 objectName: "playbackTime"
+                visible: !osd.timeStacked
                 anchors.verticalCenter: parent.verticalCenter
                 leftPadding: osd.compact ? 6 : 12
                 text: osd.formatPosition(osd.displayedPosition)
@@ -988,6 +1167,30 @@ FocusScope {
                 shortcutCommand: "script-message app-toggle-fullscreen"
                 onActivated: osd.fullscreenRequested()
             }
+        }
+    }
+
+    // The time, centred above the seek bar when the row has no room for it.
+    // Over the picture in theater, so it gets its own small plate there.
+    Rectangle {
+        id: stackedTime
+        objectName: "playbackTimeStacked"
+        visible: osd.timeStacked
+        anchors.horizontalCenter: timeline.horizontalCenter
+        anchors.bottom: timeline.top
+        anchors.bottomMargin: osd.band ? 6 : -2
+        width: stackedLabel.implicitWidth + (osd.band ? 16 : 0)
+        height: stackedLabel.implicitHeight + (osd.band ? 6 : 0)
+        radius: 5
+        color: osd.band ? Qt.alpha(Colors.panel, 0.9) : "transparent"
+        Text {
+            id: stackedLabel
+            anchors.centerIn: parent
+            text: osd.formatPosition(osd.displayedPosition) + " / " + osd.formatTime(Player.duration)
+            color: osd.cText
+            font.pixelSize: 12
+            font.family: Fonts.ui
+            font.features: { "tnum": 1 }
         }
     }
 

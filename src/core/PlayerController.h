@@ -102,7 +102,12 @@ public:
     enum class State { Idle, Loading, Buffering, Playing, Paused, Seeking, Error };
     Q_ENUM(State)
 
-    explicit PlayerController(QObject *parent = nullptr);
+    explicit PlayerController(QObject *parent = nullptr, bool offline = false);
+    Q_PROPERTY(bool offline READ offline NOTIFY offlineChanged)
+    bool offline() const { return m_offline; }
+    Q_INVOKABLE void setOffline(bool offline);
+    Q_INVOKABLE bool allowsSource(const QString &path) const;
+    Q_INVOKABLE QString playbackPath(const QString &path) const;
     ~PlayerController() override;
 
     mpv_handle *handle() const { return m_mpv; }
@@ -139,6 +144,7 @@ public:
     QStringList unavailableFiles() const { return m_unavailableFiles; }
     QVariantList playlist() const { return m_playlist; }
     QVariantList audioDevices() const { return m_audioDevices; }
+    Q_INVOKABLE void refreshAudioDevices();
     QVariantMap playbackInfo() const { return m_playbackInfo; }
     bool playbackInfoActive() const { return m_playbackInfoActive; }
     void setPlaybackInfoActive(bool active);
@@ -245,6 +251,7 @@ public slots:
     Q_INVOKABLE QStringList expandMediaPaths(const QStringList &paths) const;
 
 signals:
+    void offlineChanged();
     void subtitleLoadingChanged();
     void subtitleLoadingFailed();
     void positionChanged(double position);
@@ -321,6 +328,11 @@ private:
     int m_maxEventBatch{0};
     qint64 m_maxEventBatchNs{0};
     QElapsedTimer m_eventReportClock;
+    void guardOfflineLoad();
+    bool prepareOfflineCommand(QStringList &args);
+    bool m_offline = false;
+    QString m_resumeOfflineFile;
+    double m_resumeOfflinePosition = 0;
     QVariantMap m_fileDefaults;
     void handleScreenshotLog(const QString &level, const QString &text);
     ClipboardCapture *m_clipboardCapture{nullptr};
@@ -362,6 +374,12 @@ private:
 
     mpv_handle *m_mpv{nullptr};
     QVariantList m_audioDevices;
+#ifdef Q_OS_LINUX
+    void applyOfflineAudioDevice(const QString &device);
+    QString m_onlineAudioOutputs;
+    QString m_onlinePulseHost;
+    bool m_audioDeviceRefreshPending{false};
+#endif
     QVariantMap m_playbackInfo;
     QTimer m_playbackInfoTimer;
     quint64 m_playbackInfoObservation{0};

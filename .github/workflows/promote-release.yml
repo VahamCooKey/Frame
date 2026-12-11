@@ -28,12 +28,15 @@ jobs:
           if ($env:BUILD_RUN_ID -notmatch '^\d+$') { throw 'Invalid build run ID' }
           $build = gh run view $env:BUILD_RUN_ID --json headSha,jobs,workflowName | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $build.workflowName -ne 'Package and publish release') { throw 'Expected a release build from this repository' }
+          $windows = $build.jobs | Where-Object { $_.name -in 'windows','build / Windows build, tests, and playback' }
+          $linux = $build.jobs | Where-Object { $_.name -in 'linux','build / Ubuntu 26.04 build, tests, and playback' }
+          $mac = $build.jobs | Where-Object { $_.name -in 'macos / package','build / macos / package' }
           foreach ($step in @('Build and test', 'Playback self-test', 'First-frame startup regression', 'Create portable package', 'Build Windows setup')) {
-            if (-not ($build.jobs | Where-Object name -EQ 'windows').steps.Where({ $_.name -eq $step -and $_.conclusion -eq 'success' })) { throw "Build gate did not pass: $step" }
+            if (-not ($windows.steps | Where-Object { $_.name -eq $step -and $_.conclusion -eq 'success' })) { throw "Build gate did not pass: $step" }
           }
-          if (($build.jobs | Where-Object name -EQ 'linux').conclusion -ne 'success') { throw 'Ubuntu package checks did not pass' }
-          if (($build.jobs | Where-Object name -EQ 'macos / package').conclusion -ne 'success') { throw 'macOS installer checks did not pass' }
-          git diff --exit-code $build.headSha HEAD -- CMakeLists.txt src qml installer assets licenses scripts .github/workflows/macos.yml THIRD-PARTY-NOTICES.md NOTICE LICENSE
+          if ($linux.conclusion -ne 'success') { throw 'Ubuntu package checks did not pass' }
+          if ($mac.conclusion -ne 'success') { throw 'macOS installer checks did not pass' }
+          git diff --exit-code $build.headSha HEAD -- CMakeLists.txt src qml installer assets licenses scripts .github/workflows/ci.yml .github/workflows/macos.yml .github/workflows/release.yml THIRD-PARTY-NOTICES.md NOTICE LICENSE
           if ($LASTEXITCODE -ne 0) { throw 'Package source differs; create a fresh release build' }
           Write-Host "Reusing unchanged packages built from $($build.headSha)"
       - uses: actions/download-artifact@v4

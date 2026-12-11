@@ -58,6 +58,7 @@ public:
     // Local files only; anything else clears. Same path again is a no-op.
     Q_INVOKABLE void load(const QString &path);
     Q_INVOKABLE void clear();
+    Q_INVOKABLE void setOffline(bool offline);
 
     QString path() const { return m_path; }
     QString title() const { return m_title; }
@@ -85,6 +86,7 @@ private:
     std::shared_ptr<AudioCoverStore> m_cover = std::make_shared<AudioCoverStore>();
     std::atomic<quint64> m_generation{0};
     std::thread m_worker;
+    bool m_offline = false;
     int m_coverSerial{0};
     QString m_path, m_title, m_artist, m_album, m_coverSource;
     QVariantList m_peaks;

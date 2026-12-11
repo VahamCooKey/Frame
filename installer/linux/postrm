@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = purge ]; then
+    defaults_dir="${DPKG_ROOT:-}/etc/frame"
+    rm -f -- "$defaults_dir/update-defaults.ini"
+    rmdir --ignore-fail-on-non-empty -- "$defaults_dir" 2>/dev/null || true
+    if [ -r /usr/share/debconf/confmodule ]; then
+        . /usr/share/debconf/confmodule
+        db_purge
+    fi
+fi

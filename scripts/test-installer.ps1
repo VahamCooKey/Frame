@@ -6,6 +6,8 @@ $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 $root = Split-Path -Parent $PSScriptRoot
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
 $appKey = 'HKCU:\Software\Classes\Applications\frame.exe'
+$shellClass = '{38A1C640-C6BE-4326-87E1-6F586077EDAF}'
+$shellClassKey = "HKCU:\Software\Classes\CLSID\$shellClass"
 $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{FB829B86-44D9-4F2D-BAF2-49D54D793E15}_is1'
 if ((Test-Path $appKey) -or (Test-Path 'HKCU:\Software\Frame\Capabilities') -or
     (Test-Path "HKCU:\$uninstallKey") -or (Test-Path "HKLM:\$uninstallKey")) {
@@ -18,6 +20,13 @@ $extensions = [regex]::Matches(
 if ($extensions.Count -ne 21) { throw 'Expected 21 supported media types.' }
 $installDir = Join-Path $env:TEMP ('Frame installer test ' + [guid]::NewGuid().ToString('N'))
 $sentinel = 'FrameInstallerSmoke.OtherPlayer'
+$preferencesDir = Join-Path $env:APPDATA 'Frame'
+$preferences = Join-Path $preferencesDir 'Frame.ini'
+$sessionFile = Join-Path $preferencesDir 'playlist-session.json'
+$priorPreferences = @{}
+foreach ($path in @($preferences, $sessionFile)) {
+    if (Test-Path -LiteralPath $path) { $priorPreferences[$path] = [IO.File]::ReadAllBytes($path) }
+}
 $oldDefaults = @{}
 function Get-DefaultSnapshot($Extension) {
     $key = Get-Item "HKCU:\Software\Classes\$Extension" -ErrorAction SilentlyContinue
@@ -47,13 +56,39 @@ function Uninstall-Frame {
     }
 }
 
+function Get-InstalledPlayers {
+    # A COM ShellExecute succeeds without returning a process handle. Match
+    # the unique installation name, even if TEMP contains a short-path alias.
+    $suffix = '\' + (Split-Path -Leaf $installDir) + '\frame.exe'
+    Get-Process -Name frame -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.EndsWith($suffix, [StringComparison]::OrdinalIgnoreCase)
+    }
+}
+function Wait-InstalledPlayer([int[]]$Excluded = @()) {
+    for ($i = 0; $i -lt 60; $i++) {
+        $players = @(Get-InstalledPlayers | Where-Object { $_.Id -notin $Excluded })
+        if ($players.Count) { return $players[0] }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'The installed player did not start.'
+}
+
 try {
-    # Installing twice also covers upgrading an existing installation in place.
+    # Make both choices in Setup, then run an upgrade with no choices.
     foreach ($attempt in 1..2) {
-        $p = Start-Process -FilePath $Installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon',('/DIR="' + $installDir + '"') -WindowStyle Hidden -PassThru -Wait
+        $setupArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/TASKS=desktopicon',('/DIR="' + $installDir + '"'))
+        if ($attempt -eq 1) { $setupArgs += @('/UPDATEMODE=offline','/UPDATEFREQUENCY=weekly') }
+        $p = Start-Process -FilePath $Installer -ArgumentList $setupArgs -WindowStyle Hidden -PassThru -Wait
         if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+        $saved = Get-Content -LiteralPath $preferences
+        if (($saved -cnotcontains 'updates\mode=offline') -or ($saved -cnotcontains 'updates\frequency=weekly')) {
+            throw "Installer pass $attempt failed to apply or retain the update mode and frequency."
+        }
         Assert-Value 'HKCU:\Software\RegisteredApplications' 'Frame' 'Software\Frame\Capabilities'
         Assert-Value $appKey 'FriendlyAppName' 'Frame'
+        Assert-Value "$shellClassKey\LocalServer32" '' ('"' + $installDir + '\frame.exe"')
+        Assert-Value "$appKey\shell\open" 'MultiSelectModel' 'Player'
+        Assert-Value "$appKey\shell\open\DropTarget" 'Clsid' $shellClass
         foreach ($dll in @('opengl32sw.dll', 'vulkan-1.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path $installDir $dll))) { throw "Missing packaged runtime: $dll" }
         }
@@ -63,6 +98,8 @@ try {
             Assert-Value "$appKey\SupportedTypes" $ext ''
             Assert-Value "HKCU:\Software\Classes\$ext\OpenWithProgids" $progId ''
             Assert-Value "HKCU:\Software\Classes\$progId\shell\open\command" '' ('"' + $installDir + '\frame.exe" "%1"')
+            Assert-Value "HKCU:\Software\Classes\$progId\shell\open" 'MultiSelectModel' 'Player'
+            Assert-Value "HKCU:\Software\Classes\$progId\shell\open\DropTarget" 'Clsid' $shellClass
             $icon = (Get-Item "HKCU:\Software\Classes\$progId\DefaultIcon").GetValue('')
             if (-not (Test-Path -LiteralPath ($icon -replace ',0$','').Trim('"'))) { throw "Missing icon for $ext" }
         }
@@ -106,11 +143,31 @@ public static class FrameIconProbe {
         if (-not $shortcutIcon.EndsWith('\Frame.ico', [StringComparison]::OrdinalIgnoreCase)) { throw 'Shortcut uses a stale icon source.' }
     }
 
+    # The unattended smoke uses a returning user's offline profile.
+    [IO.Directory]::CreateDirectory($preferencesDir) | Out-Null
+    [IO.File]::WriteAllLines($preferences, [string[]]@('[settings]', 'interface\shortcutGuideSeen=true',
+        'updates\mode=offline', 'general\folderAutoEnqueue=false', 'general\restorePlaylist=true'))
+
     # Ask the Windows shell to execute Frame's registered verb with a spaced path.
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class FrameShellProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Point { public int x, y; }
+    [ComImport, Guid("00000122-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDropTarget {
+        void DragEnter(System.Runtime.InteropServices.ComTypes.IDataObject data, uint key, Point position, ref uint effect);
+        void DragOver(uint key, Point position, ref uint effect);
+        void DragLeave();
+        void Drop(System.Runtime.InteropServices.ComTypes.IDataObject data, uint key, Point position, ref uint effect);
+    }
+    public static void OpenSelection(string clsid, System.Runtime.InteropServices.ComTypes.IDataObject data) {
+        var target = (IDropTarget)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid(clsid)));
+        uint effect = 1;
+        try { target.Drop(data, 0, new Point(), ref effect); }
+        finally { Marshal.ReleaseComObject(target); }
+    }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct ShellInfo {
         public int cbSize; public uint mask; public IntPtr hwnd;
@@ -146,7 +203,8 @@ public static class FrameShellProbe {
     # directory + filename, not the spelling of the user's parent directory.
     $mediaSuffix = (Split-Path -Leaf $installDir) + '/Explorer open test.mp4'
     Copy-Item -LiteralPath (Join-Path $root 'assets\test\sample.mkv') -Destination $mediaPath
-    $shellProcess = Get-Process -Id ([FrameShellProbe]::Open($mediaPath))
+    [void][FrameShellProbe]::Open($mediaPath)
+    $shellProcess = Wait-InstalledPlayer
     try {
         $log = Join-Path $env:APPDATA 'Frame\logs\frame.log'
         $loaded = $false
@@ -178,7 +236,7 @@ public static class FrameShellProbe {
     $registeredDefaults = @{}
     foreach ($ext in $extensions) { $registeredDefaults[$ext] = [FrameShellProbe]::DefaultProgId($ext) }
     Uninstall-Frame
-    if ((Test-Path $appKey) -or (Test-Path 'HKCU:\Software\Frame\Capabilities')) { throw 'Uninstall left Frame application registration.' }
+    if ((Test-Path $appKey) -or (Test-Path $shellClassKey) -or (Test-Path 'HKCU:\Software\Frame\Capabilities')) { throw 'Uninstall left Frame application registration.' }
     $registered = Get-Item 'HKCU:\Software\RegisteredApplications'
     if ($registered.GetValueNames() -contains 'Frame') { throw 'Uninstall left Default apps registration.' }
     foreach ($ext in $extensions) {
@@ -208,7 +266,32 @@ public static class FrameShellProbe {
     }
     $defaultMedia = Join-Path $installDir 'Double click default test.mp4'
     Copy-Item -LiteralPath (Join-Path $root 'assets\test\sample.mkv') -Destination $defaultMedia
-    $defaultProcess = Get-Process -Id ([FrameShellProbe]::Open($defaultMedia, $true))
+    # Send Explorer's actual CF_HDROP selection to the installed local server.
+    # Its two files must appear in one playlist, in order.
+    Add-Type -AssemblyName System.Windows.Forms
+    $selectionNames = @('Batch B.mp4', 'Batch C.mp4')
+    $selection = [Collections.Specialized.StringCollection]::new()
+    foreach ($name in $selectionNames) {
+        $path = Join-Path $installDir $name
+        Copy-Item -LiteralPath $defaultMedia -Destination $path
+        [void]$selection.Add($path)
+    }
+    $data = [System.Windows.Forms.DataObject]::new()
+    $data.SetFileDropList($selection)
+    [FrameShellProbe]::OpenSelection($shellClass, $data)
+    $groupProcess = Wait-InstalledPlayer
+    $playlistVerified = $false
+    for ($i = 0; $i -lt 60; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (Test-Path -LiteralPath $sessionFile) {
+            $entries = @( (Get-Content -Raw -LiteralPath $sessionFile | ConvertFrom-Json).entries |
+                ForEach-Object { [IO.Path]::GetFileName($_.filename) } )
+            if (($entries -join '|') -ceq ($selectionNames -join '|')) { $playlistVerified = $true; break }
+        }
+    }
+    if (-not $playlistVerified) { throw 'Explorer selection did not produce one ordered two-file queue.' }
+    [void][FrameShellProbe]::Open($defaultMedia, $true)
+    $defaultProcess = Wait-InstalledPlayer -Excluded @($groupProcess.Id)
     try {
         if (-not $defaultProcess.Path.EndsWith('\frame.exe', [StringComparison]::OrdinalIgnoreCase)) { throw 'Default shell opening selected another player.' }
         $loadedDefault = $false
@@ -221,6 +304,7 @@ public static class FrameShellProbe {
         if (-not $loadedDefault) { throw 'Default file opening did not load the selected video.' }
     } finally {
         if (-not $defaultProcess.HasExited) { Stop-Process -Id $defaultProcess.Id -Force; $defaultProcess.WaitForExit() }
+        if (-not $groupProcess.HasExited) { Stop-Process -Id $groupProcess.Id -Force; $groupProcess.WaitForExit() }
     }
     Remove-Item -LiteralPath $defaultMedia
     Uninstall-Frame
@@ -230,6 +314,15 @@ public static class FrameShellProbe {
     Assert-Value $otherHandlers $sentinel ''
     Write-Host 'PASS: canonical executable/shortcut icons, install/upgrade, 21 registrations, explicit bulk video defaults, actual default shell opening, installed playback, uninstall/default restoration and other handlers.'
 } finally {
+    # Clean up the disposable test install even if an assertion fired
+    # between a shell launch and its scoped process cleanup.
+    foreach ($player in @(Get-InstalledPlayers)) {
+        if (-not $player.HasExited) { $player.Kill(); $player.WaitForExit() }
+    }
+    foreach ($path in @($preferences, $sessionFile)) {
+        if ($priorPreferences.ContainsKey($path)) { [IO.File]::WriteAllBytes($path, $priorPreferences[$path]) }
+        elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+    }
     Uninstall-Frame
     Remove-ItemProperty -LiteralPath $otherHandlers -Name $sentinel -ErrorAction SilentlyContinue
 }

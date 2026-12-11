@@ -425,7 +425,7 @@ bool ShortcutManager::handleKeyPress(int key, Qt::KeyboardModifiers mods)
     // cannot implement replay. Send simple playback actions through the
     // same controller path as the UI while retaining input.conf/remaps.
     const QString action = commandForKey(name).simplified();
-    if (action == QStringLiteral("cycle pause")
+    if (m_player->offline() || action == QStringLiteral("cycle pause")
         || action == QStringLiteral("playlist-next")
         || action == QStringLiteral("playlist-prev")
         || action == QStringLiteral("set pause no")
@@ -448,6 +448,9 @@ bool ShortcutManager::handleWheel(int deltaY, Qt::KeyboardModifiers mods)
     if (deltaY == 0 || !m_player)
         return false;
     const QString name = deltaY > 0 ? QStringLiteral("WHEEL_UP") : QStringLiteral("WHEEL_DOWN");
-    m_player->command({QStringLiteral("keypress"), name});
+    if (m_player->offline())
+        m_player->command(commandForKey(name).simplified().split(QLatin1Char(' ')));
+    else
+        m_player->command({QStringLiteral("keypress"), name});
     return true;
 }

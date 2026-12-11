@@ -1,0 +1,30 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+
+case "$1" in
+    configure|reconfigure) ;;
+    *) exit 0 ;;
+esac
+
+db_get frame/update-mode
+case "$RET" in
+    automatic|notify|offline) mode="$RET" ;;
+    *) mode=automatic ;;
+esac
+db_get frame/update-frequency
+case "$RET" in
+    daily|weekly|monthly) frequency="$RET" ;;
+    *) frequency=daily ;;
+esac
+
+defaults_dir="${DPKG_ROOT:-}/etc/frame"
+umask 022
+mkdir -p -- "$defaults_dir"
+defaults_tmp="$(mktemp "$defaults_dir/.update-defaults.XXXXXX")"
+trap 'rm -f -- "$defaults_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+printf '[updates]\nmode=%s\nfrequency=%s\n' \
+    "$mode" "$frequency" > "$defaults_tmp"
+chmod 0644 "$defaults_tmp"
+mv -fT -- "$defaults_tmp" "$defaults_dir/update-defaults.ini"

@@ -70,6 +70,12 @@ try {
     Copy-Item -LiteralPath (Join-Path $root "licenses\LLVM.txt") -Destination $licenseDir
     Copy-Item -LiteralPath (Join-Path $root "licenses\MPL-2.0.txt") -Destination $licenseDir
     Copy-Item -LiteralPath (Join-Path $root "assets\fonts\Inter-OFL.txt") -Destination $licenseDir
+
+    foreach ($tool in @('frame-portable-update.exe', 'frame-portable-launcher.exe')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $staging $tool) -PathType Leaf)) {
+            throw "Missing $tool. Rebuild Frame before packaging."
+        }
+    }
 } catch {
     Write-Error "staging failed: $_"
     exit 1
@@ -78,11 +84,33 @@ try {
 # --- zip (exit 2) ---
 $zip = Join-Path $root ("build\Frame-" + $version + "-win-x64.zip")
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+$generation = [Guid]::NewGuid().ToString('N')
+$archiveStage = Join-Path $root ("build\portable-stage-" + $generation)
+$archiveStageCreated = $false
 try {
-    Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zip -CompressionLevel Optimal
+    $payload = Join-Path $archiveStage ("frame-versions\" + $generation)
+    New-Item -ItemType Directory -Path $archiveStage -ErrorAction Stop | Out-Null
+    $archiveStageCreated = $true
+    New-Item -ItemType Directory -Path $payload -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $staging 'frame-portable-launcher.exe') -Destination (Join-Path $archiveStage 'frame.exe')
+    Get-ChildItem -LiteralPath $staging | Where-Object Name -ne 'frame-portable-launcher.exe' |
+        Copy-Item -Destination $payload -Recurse -Force
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    [IO.File]::WriteAllText((Join-Path $archiveStage 'frame-portable.ini'), $generation, $utf8)
+    $manifest = 'frame-portable.files.json'
+    $owned = @(Get-ChildItem -LiteralPath $payload -File -Recurse | ForEach-Object {
+        $_.FullName.Substring($payload.Length + 1).Replace('\', '/')
+    }) + @($manifest)
+    [IO.File]::WriteAllText((Join-Path $payload $manifest), (ConvertTo-Json -InputObject $owned -Compress), $utf8)
+    Compress-Archive -Path (Join-Path $archiveStage "*") -DestinationPath $zip -CompressionLevel Optimal
 } catch {
     Write-Error "zip failed: $_"
     exit 2
+} finally {
+    $expectedStage = Join-Path ([IO.Path]::GetFullPath((Join-Path $root 'build'))) ("portable-stage-" + $generation)
+    if ($archiveStageCreated -and (Resolve-Path -LiteralPath $archiveStage).Path -eq $expectedStage) {
+        Remove-Item -LiteralPath $archiveStage -Recurse -Force
+    }
 }
 
 $sizeMb = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 1)

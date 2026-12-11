@@ -1,52 +1,63 @@
 #pragma once
 
-// One Frame window per user. A second launch (Explorer double-click, "Open
-// with", the command line) hands its files to the running instance over a
-// local socket and exits, instead of opening another window.
-//
-// Protocol: one UTF-8 JSON line, {"files": [...], "enqueue": bool}, answered
-// with "ok\n". At most 4 MiB including the newline, 16 active clients, and
-// five seconds from acceptance to a complete request. One request per
-// connection; oversized, invalid, or expired requests are disconnected.
-
 #include <QObject>
-#include <QStringList>
 #include <QSet>
+#include <QStringList>
+#include <QVariantMap>
+#include <memory>
 
 class QLocalServer;
 class QLocalSocket;
+class QLockFile;
 
+// Local transport and live membership for one user's Frame windows. Each real
+// window owns its socket and a crash-recoverable lease until it shuts down.
 class SingleInstance : public QObject {
     Q_OBJECT
+    Q_PROPERTY(QString sessionId READ sessionId CONSTANT)
+    Q_PROPERTY(bool ownsDefaults READ ownsDefaults CONSTANT)
 public:
     explicit SingleInstance(QObject *parent = nullptr);
     ~SingleInstance() override;
 
-    // Per-user server name; tests pass their own so they never reach a
-    // real running Frame.
+    // Returns true only if another window accepted this launch. Otherwise we
+    // have joined the current session (or started a new one) as a player.
+    bool routeOrJoin(const QVariantMap &request, bool reuseBusy, bool forceNew,
+                     const QString &registryDirectory = {});
+    QString sessionId() const { return m_sessionId; }
+    bool ownsDefaults() const { return m_ownsDefaults; }
+    bool hasMedia() const { return m_hasMedia; }
+    Q_INVOKABLE bool hasOtherMedia() const;
+    Q_INVOKABLE bool hasOtherWindows() const;
+    Q_INVOKABLE bool isPrimaryWindow() const;
+    Q_INVOKABLE void setMediaOpen(bool open);
+    void activated();
+    Q_INVOKABLE void preparePlayback(const QString &target, const QVariantMap &request);
+    QVariantMap takePlaybackOptions(const QString &loadedPath);
+    static QStringList launchArguments(const QVariantMap &request);
+    static QStringList absoluteInputs(const QStringList &files);
+
     static QString defaultServerName();
-
-    // Tries to deliver the files to a running instance. True means they
-    // were accepted and this process should exit. False means nobody is
-    // listening (or it did not answer in time): become the instance.
     static bool forwardToRunning(const QStringList &files, bool enqueue,
-                                 const QString &serverName = defaultServerName(),
-                                 int timeoutMs = 1500);
-
-    // Starts listening. A stale socket left by a crashed instance is
-    // removed first. False means another process holds the name.
+                                 const QString &serverName = defaultServerName(), int timeoutMs = 1500);
     bool listen(const QString &serverName = defaultServerName());
-    // Stop accepting handoffs (called at shutdown, so a launch during the
-    // last moments starts its own window instead of sending files to a
-    // process that is about to exit).
     void close();
 
 signals:
-    // Files forwarded by a later launch. enqueue mirrors the sender's
-    // --no-enqueue flag.
-    void openRequested(const QStringList &files, bool enqueue);
+    void openRequested(const QStringList &files, bool enqueue, const QVariantMap &request);
 
 private:
+    bool publishState();
     QLocalServer *m_server{nullptr};
     QSet<QLocalSocket *> m_clients;
+    QString m_directory;
+    QString m_memberId;
+    QString m_sessionId;
+    std::unique_ptr<QLockFile> m_lease;
+    bool m_ownsDefaults{true};
+    bool m_hasMedia{false};
+    qint64 m_activatedAt{0};
+    qint64 m_order{0};
+    QString m_launchTarget;
+    QVariantMap m_launchOptions;
 };

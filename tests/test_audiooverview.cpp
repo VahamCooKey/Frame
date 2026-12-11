@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 
 #include "core/AudioOverview.h"
 
@@ -47,14 +48,27 @@ private slots:
         QVERIFY(overview.path().isEmpty());
     }
 
+    void fixtureProducesTagsAndPeaks_data()
+    {
+        QTest::addColumn<bool>("offline");
+        QTest::newRow("online") << false;
+        QTest::newRow("offline") << true;
+    }
+
     void fixtureProducesTagsAndPeaks()
     {
         const QString file = QFINDTESTDATA("fixtures/audio-tagged.mp3");
         if (file.isEmpty())
             QSKIP("fixtures/audio-tagged.mp3 not present");
+        QFETCH(bool, offline);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString local = dir.filePath(QStringLiteral("track.mp3"));
+        QVERIFY(QFile::copy(file, local));
         AudioOverview overview;
+        overview.setOffline(offline);
         QSignalSpy peaks(&overview, &AudioOverview::peaksChanged);
-        overview.load(file);
+        overview.load(local);
         QTRY_VERIFY_WITH_TIMEOUT(!overview.peaks().isEmpty(), 20000);
         QCOMPARE(overview.title(), QStringLiteral("Frame Fixture"));
         QCOMPARE(overview.artist(), QStringLiteral("Frame Tests"));
