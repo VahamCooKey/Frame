@@ -107,6 +107,20 @@ void put(const QString &path, const QByteArray &content)
     QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
     QCOMPARE(file.write(content), qint64(content.size()));
 }
+#ifdef Q_OS_WIN
+std::unique_ptr<QThread> brieflyHoldFileForReading(const QString &path)
+{
+    const HANDLE reader = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (reader == INVALID_HANDLE_VALUE) return {};
+    std::unique_ptr<QThread> releaseReader(QThread::create([reader] {
+        QThread::msleep(15);
+        CloseHandle(reader);
+    }));
+    releaseReader->start();
+    return releaseReader;
+}
+#endif
 void portableTree(const QDir &dir, const QByteArray &exe, const QStringList &extra)
 {
     put(dir.filePath("frame.exe"), exe);
@@ -365,16 +379,10 @@ private slots:
         next.startSession("second");
 
         const QString statePath = QDir(env.updateDirectory).filePath(env.format + "/state.json");
-        const HANDLE reader = CreateFileW(reinterpret_cast<LPCWSTR>(statePath.utf16()), GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        QVERIFY(reader != INVALID_HANDLE_VALUE);
         // A reader can briefly prevent Windows from replacing an existing
         // file even though the updater owns its own transaction lock.
-        std::unique_ptr<QThread> releaseReader(QThread::create([reader] {
-            QThread::msleep(15);
-            CloseHandle(reader);
-        }));
-        releaseReader->start();
+        const auto releaseReader = brieflyHoldFileForReading(statePath);
+        QVERIFY(releaseReader);
         const QString offer = next.considerOffer();
         QVERIFY(releaseReader->wait(5000));
         QCOMPARE(offer, QStringLiteral("download"));
@@ -417,10 +425,17 @@ private slots:
             if (!extractor) return;
             connect(extractor, &QProcess::finished, &app, [&](int, QProcess::ExitStatus) {
                 if (goOffline) {
-                    QSettings prefs(env.settingsFile, QSettings::IniFormat);
-                    prefs.setValue("settings/updates/mode", "offline");
-                    prefs.sync();
-                    QCOMPARE(prefs.status(), QSettings::NoError);
+                    const auto reader = brieflyHoldFileForReading(env.settingsFile);
+                    QVERIFY(reader);
+                    QVERIFY(writePreferences(env.settingsFile, "offline", "keep"));
+                    QVERIFY(reader->wait(5000));
+                    // Read a distinct file so a cached QSettings value cannot
+                    // stand in for a successful write to disk.
+                    const QString copy = f.directory.filePath("saved.ini");
+                    QVERIFY(QFile::copy(env.settingsFile, copy));
+                    const QSettings saved(copy, QSettings::IniFormat);
+                    QCOMPARE(saved.value("settings/updates/mode").toString(), QStringLiteral("offline"));
+                    QCOMPARE(saved.value("settings/updates/frequency").toString(), QStringLiteral("weekly"));
                 } else {
                     const QJsonObject state{{"release", release("2.0.0", env.format)},
                                             {"checked", f.time.toSecsSinceEpoch()}};

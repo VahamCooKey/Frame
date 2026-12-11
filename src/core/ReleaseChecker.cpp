@@ -290,8 +290,7 @@ bool ReleaseChecker::editState(const std::function<bool(QJsonObject &)> &change)
 
 void ReleaseChecker::configure(const QString &mode, const QString &frequency)
 {
-    QSettings prefs(m_env.settingsFile, QSettings::IniFormat);
-    if (!writePreferences(prefs, mode, frequency)) {
+    if (!writePreferences(m_env.settingsFile, mode, frequency)) {
         setStatus(tr("Frame could not save the update preference."));
         return;
     }

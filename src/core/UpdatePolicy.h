@@ -5,11 +5,9 @@
 #include <QUrl>
 #include <optional>
 
-class QSettings;
-
 namespace FrameUpdate {
 bool validPreferences(const QString &mode, const QString &frequency);
-bool writePreferences(QSettings &settings, const QString &mode, const QString &frequency);
+bool writePreferences(const QString &settingsFile, const QString &mode, const QString &frequency);
 
 struct Asset {
     qint64 id = 0;

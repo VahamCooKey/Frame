@@ -8,6 +8,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QSysInfo>
+#include <QThread>
 #include <QVersionNumber>
 
 namespace FrameUpdate {
@@ -17,16 +18,30 @@ bool validPreferences(const QString &mode, const QString &frequency)
         && (frequency == "daily" || frequency == "weekly" || frequency == "monthly" || frequency == "keep");
 }
 
-bool writePreferences(QSettings &settings, const QString &mode, const QString &frequency)
+bool writePreferences(const QString &settingsFile, const QString &mode, const QString &frequency)
 {
     if (!validPreferences(mode, frequency)) return false;
-    if (mode != "keep") {
-        settings.setValue("settings/updates/mode", mode);
-        if (mode != "automatic") settings.setValue("settings/updates/lastOffMode", mode);
+    // A Windows reader can temporarily prevent QSettings from replacing the
+    // INI file. Each attempt needs a fresh instance because status() retains
+    // the first error even if a later sync succeeds.
+#ifdef Q_OS_WIN
+    constexpr int delaysMs[] = {0, 10, 25, 50, 100};
+#else
+    constexpr int delaysMs[] = {0};
+#endif
+    for (int delay : delaysMs) {
+        if (delay) QThread::msleep(delay);
+        QSettings settings(settingsFile, QSettings::IniFormat);
+        if (mode != "keep") {
+            settings.setValue("settings/updates/mode", mode);
+            if (mode != "automatic") settings.setValue("settings/updates/lastOffMode", mode);
+        }
+        if (frequency != "keep") settings.setValue("settings/updates/frequency", frequency);
+        settings.sync();
+        if (settings.status() == QSettings::NoError) return true;
+        if (settings.status() != QSettings::AccessError) return false;
     }
-    if (frequency != "keep") settings.setValue("settings/updates/frequency", frequency);
-    settings.sync();
-    return settings.status() == QSettings::NoError;
+    return false;
 }
 
 namespace {

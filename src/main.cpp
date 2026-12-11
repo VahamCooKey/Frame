@@ -202,7 +202,7 @@ int main(int argc, char *argv[])
         installer.setApplicationName(QStringLiteral("Frame"));
         migrateSettingsFromGDPlayer();
         QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Frame", "Frame");
-        return FrameUpdate::writePreferences(prefs, args[2], args[3]) ? 0 : 2;
+        return FrameUpdate::writePreferences(prefs.fileName(), args[2], args[3]) ? 0 : 2;
     }
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
 #ifdef Q_OS_MACOS
