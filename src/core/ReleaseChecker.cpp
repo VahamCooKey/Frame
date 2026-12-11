@@ -67,11 +67,37 @@ ReleaseChecker::Environment productionEnvironment()
     return env;
 }
 
-QJsonObject readState(const QString &path)
+std::optional<QJsonObject> readState(const QString &path)
 {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly) || file.size() > metadataLimit) return {};
-    return QJsonDocument::fromJson(file.readAll()).object();
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (!QFileInfo::exists(path)) return QJsonObject{};
+        return std::nullopt;
+    }
+    if (file.size() > metadataLimit) return QJsonObject{};
+    const auto bytes = file.readAll();
+    if (file.error() != QFileDevice::NoError) return std::nullopt;
+    return QJsonDocument::fromJson(bytes).object();
+}
+
+bool writeState(const QString &path, const QJsonObject &state)
+{
+    const QByteArray bytes = QJsonDocument(state).toJson(QJsonDocument::Compact);
+    // Windows readers can briefly deny rename. Keep the transaction lock
+    // across a bounded retry so two windows cannot both claim a reminder.
+#ifdef Q_OS_WIN
+    constexpr int retryDelaysMs[] = {0, 4, 12, 24};
+#else
+    constexpr int retryDelaysMs[] = {0};
+#endif
+    for (int delay : retryDelaysMs) {
+        if (delay) QThread::msleep(delay);
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return false;
+        if (file.commit()) return true;
+        if (file.error() != QFileDevice::RenameError && file.error() != QFileDevice::PermissionsError) return false;
+    }
+    return false;
 }
 
 qint64 rateLimitDeadline(QNetworkReply *reply, qint64 now)
@@ -218,14 +244,19 @@ void ReleaseChecker::refresh()
         if (QDir().mkpath(directory) && !m_watcher.directories().contains(directory))
             m_watcher.addPath(directory);
     }
-    // Some platforms report atomic replacement through the directory watch,
-    // others report in-place writes through the file watch.
-    for (const auto &path : {m_env.settingsFile, statePath()}) {
+    // Settings can also be edited in place. On Windows the directory watch
+    // catches our atomic state replacements without opening the destination
+    // during rename.
+    QStringList watchedFiles{m_env.settingsFile};
+#ifndef Q_OS_WIN
+    watchedFiles.append(statePath());
+#endif
+    for (const auto &path : watchedFiles) {
         if (QFileInfo::exists(path) && !m_watcher.files().contains(path)) m_watcher.addPath(path);
     }
     const auto state = readState(statePath());
-    if (state != m_state) {
-        m_state = state;
+    if (state && *state != m_state) {
+        m_state = *state;
         m_release = parseRelease(m_state.value("release").toObject(), m_env.format);
         emit statusChanged();
     }
@@ -246,10 +277,9 @@ bool ReleaseChecker::editState(const std::function<bool(QJsonObject &)> &change)
     QLockFile lock(dir + QStringLiteral("/state.lock"));
     if (!lock.tryLock(150)) { m_localRetry = now() + 2; return false; }
     auto state = readState(statePath());
-    if (!change(state)) return false;
-    QSaveFile file(statePath());
-    const QByteArray bytes = QJsonDocument(state).toJson(QJsonDocument::Compact);
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) {
+    if (!state) { m_localRetry = now() + 2; return false; }
+    if (!change(*state)) return false;
+    if (!writeState(statePath(), *state)) {
         m_localRetry = now() + 60;
         return false;
     }

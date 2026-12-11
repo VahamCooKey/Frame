@@ -417,12 +417,13 @@ add_executable(test_releasechecker tests/test_releasechecker.cpp
     src/core/ReleaseChecker.cpp src/core/UpdatePolicy.cpp src/core/PortablePackage.cpp)
 target_include_directories(test_releasechecker PRIVATE src)
 target_link_libraries(test_releasechecker PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
-add_test(NAME test_releasechecker COMMAND test_releasechecker)
+add_test(NAME test_releasechecker COMMAND test_releasechecker
+    -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_releasechecker.xml,junitxml")
 add_executable(test_updatehandoff tests/test_updatehandoff.cpp src/core/UpdateHandoff.cpp
     src/core/SingleInstance.cpp src/core/ReleaseChecker.cpp src/core/UpdatePolicy.cpp)
 target_include_directories(test_updatehandoff PRIVATE src)
 target_link_libraries(test_updatehandoff PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
-add_test(NAME test_updatehandoff COMMAND test_updatehandoff)
+add_test(NAME test_updatehandoff COMMAND test_updatehandoff -o -,txt)
 
 add_executable(test_logsanitizer tests/test_logsanitizer.cpp src/core/LogSanitizer.cpp)
 target_include_directories(test_logsanitizer PRIVATE src)

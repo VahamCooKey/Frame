@@ -122,6 +122,7 @@ jobs:
           ./build/Release/test_startup_presentation.exe | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'First-frame startup regression failed' }
       - name: Create portable package
+        id: portable
         shell: pwsh
         run: ./scripts/package.ps1
       - name: Build Windows setup
@@ -143,15 +144,17 @@ jobs:
       - name: Verify Windows install and file integration
         shell: pwsh
         run: ./scripts/test-installer.ps1 -Installer "build/Frame-Setup-$((Get-Item 'build/Release/frame.exe').VersionInfo.ProductVersion).exe"
-      - name: Collect installer playback logs
+      - name: Collect Windows test and installer diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: Frame-installer-diagnostics
-          path: ~/AppData/Roaming/Frame/logs/*.log
+          path: |
+            build/test_releasechecker.xml
+            ~/AppData/Roaming/Frame/logs/*.log
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
         with:
           name: Frame-Windows-x64
           path: |

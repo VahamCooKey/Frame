@@ -12,6 +12,10 @@
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QtTest>
+#ifdef Q_OS_WIN
+#include <QtCore/qt_windows.h>
+#include <QThread>
+#endif
 
 using namespace FrameUpdate;
 
@@ -230,7 +234,8 @@ private slots:
         ReleaseChecker original("0.8.1", f.env()), peer("0.8.1", f.env());
         original.startSession("first"); peer.startSession("first");
         original.check(); peer.check();
-        QTRY_VERIFY(original.readyToInstall() || peer.readyToInstall());
+        QTRY_VERIFY(original.readyToInstall());
+        QTRY_VERIFY(peer.readyToInstall());
         QCOMPARE(f.network.requests.size(), 3);
         QCOMPARE(original.considerOffer(), QString());
         ReleaseChecker next("0.8.1", f.env()); next.startSession("second");
@@ -346,6 +351,36 @@ private slots:
     }
 
 #ifdef Q_OS_WIN
+    void reminderSurvivesTemporaryWindowsReadHandle()
+    {
+        Fixture f;
+        const auto env = f.env();
+        ReleaseChecker first("0.8.1", env);
+        first.configure("notify", "monthly");
+        first.startSession("first");
+        f.metadata();
+        first.check();
+        QTRY_VERIFY(first.updateAvailable());
+        ReleaseChecker next("0.8.1", env);
+        next.startSession("second");
+
+        const QString statePath = QDir(env.updateDirectory).filePath(env.format + "/state.json");
+        const HANDLE reader = CreateFileW(reinterpret_cast<LPCWSTR>(statePath.utf16()), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(reader != INVALID_HANDLE_VALUE);
+        // A reader can briefly prevent Windows from replacing an existing
+        // file even though the updater owns its own transaction lock.
+        std::unique_ptr<QThread> releaseReader(QThread::create([reader] {
+            QThread::msleep(15);
+            CloseHandle(reader);
+        }));
+        releaseReader->start();
+        const QString offer = next.considerOffer();
+        QVERIFY(releaseReader->wait(5000));
+        QCOMPARE(offer, QStringLiteral("download"));
+        QVERIFY(next.considerOffer().isEmpty());
+    }
+
     void portableExtractionChecksSharedState_data()
     {
         QTest::addColumn<bool>("goOffline");
