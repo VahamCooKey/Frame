@@ -215,10 +215,12 @@ bool SingleInstance::listen(const QString &serverName)
                     if (!files.isEmpty()) setMediaOpen(true); // Reserve the window before acknowledging.
                     client->write("ok\n");
                     client->flush();
-                    // Finish socket work before invoking application code:
-                    // a handler can close us and process deferred deletion.
                     client->disconnectFromServer();
-                    emit openRequested(files, enqueue, request.toVariantMap());
+                    // A receiver can close the window and drain deferred
+                    // deletions. Let Qt finish dispatching the socket event first.
+                    QMetaObject::invokeMethod(this, [this, files, enqueue, options = request.toVariantMap()] {
+                        emit openRequested(files, enqueue, options);
+                    }, Qt::QueuedConnection);
                 } else {
                     reject();
                 }

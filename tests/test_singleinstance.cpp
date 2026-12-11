@@ -335,7 +335,10 @@ void TestSingleInstance::reentrantClose()
     const QString name = uniqueName();
     QVERIFY(server.listen(name));
     QSignalSpy spy(&server, &SingleInstance::openRequested);
+    bool readObserved = false;
+    bool deliveredAfterRead = false;
     connect(&server, &SingleInstance::openRequested, &server, [&] {
+        deliveredAfterRead = readObserved;
         server.close();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
@@ -343,10 +346,18 @@ void TestSingleInstance::reentrantClose()
     QLocalSocket client;
     client.connectToServer(name);
     QVERIFY(client.waitForConnected(1000));
+    // Attach after Frame's socket handler. A receiver is allowed to tear
+    // down the listener, so it must run after readyRead has unwound.
+    QTRY_VERIFY(server.findChild<QLocalSocket *>() != nullptr);
+    connect(server.findChild<QLocalSocket *>(), &QLocalSocket::readyRead, &server, [&] {
+        readObserved = true;
+    });
     client.write("{}\n{}\n");
     client.flush();
     QTRY_COMPARE(spy.count(), 1);
     QTRY_VERIFY(client.state() == QLocalSocket::UnconnectedState);
+    QVERIFY(deliveredAfterRead);
+    QCOMPARE(client.readAll(), QByteArray("ok\n"));
 }
 
 // No "second listener fails" case: Windows named pipes accept several
