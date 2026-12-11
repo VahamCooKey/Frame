@@ -2,7 +2,7 @@
 # request it via CONTRACTS.md.
 cmake_minimum_required(VERSION 3.24)
 
-project(Frame VERSION 0.8.1 LANGUAGES CXX)
+project(Frame VERSION 0.9.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,8 +16,8 @@ qt_standard_project_setup()
 # the build. src/platform/NativeWindowFactory.cpp holds the matching #ifdef
 # that picks the class; main.cpp never names a concrete platform class.
 if(WIN32)
-    set(FRAME_PLATFORM_SOURCES src/platform/NativeWindowWin32.cpp src/platform/WindowsMediaSession.cpp)
-    set(FRAME_PLATFORM_LIBS dwmapi ole32 uuid windowsapp)
+    set(FRAME_PLATFORM_SOURCES src/platform/NativeWindowWin32.cpp src/platform/WindowsMediaSession.cpp src/platform/ExplorerOpenWin.cpp)
+    set(FRAME_PLATFORM_LIBS dwmapi ole32 uuid shell32 windowsapp)
 elseif(APPLE)
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 20)
@@ -42,7 +42,9 @@ set(FRAME_SOURCES
     src/core/ThumbnailGenerator.cpp
     src/core/AudioOverview.cpp
     src/core/MediaNameFormatter.cpp
-    src/core/ReleaseChecker.cpp
+    src/core/ReleaseChecker.cpp src/core/UpdatePolicy.cpp
+    src/core/UpdateHandoff.cpp
+    src/core/LocalFilePicker.cpp
     src/core/SingleInstance.cpp
     src/core/LogSanitizer.cpp
     src/core/FileLogger.cpp
@@ -103,15 +105,29 @@ else()
     add_library(mpv ALIAS PkgConfig::MPV)
 endif()
 
+add_library(frame_offline_media STATIC src/core/OfflineMedia.cpp)
+target_include_directories(frame_offline_media PUBLIC src)
+target_link_libraries(frame_offline_media PUBLIC Qt6::Core mpv)
+
 target_link_libraries(frame PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Network
-    mpv ${FRAME_PLATFORM_LIBS}
+    frame_offline_media ${FRAME_PLATFORM_LIBS}
 )
 
 if(WIN32)
     add_executable(frame-associations src/platform/FileAssociationsWin.cpp src/platform/UserChoiceHashWin.cpp)
     target_link_libraries(frame-associations PRIVATE Qt6::Core advapi32 shlwapi shell32 user32)
-    add_dependencies(frame frame-associations)
+    add_executable(frame-portable-launcher WIN32 src/platform/PortableLauncherWin.cpp "${CMAKE_CURRENT_BINARY_DIR}/frame.rc")
+    set_target_properties(frame-portable-launcher PROPERTIES AUTOMOC OFF AUTOUIC OFF
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    target_link_libraries(frame-portable-launcher PRIVATE user32)
+    if(MINGW)
+        target_link_options(frame-portable-launcher PRIVATE -static)
+    endif()
+    qt_add_executable(frame-portable-update WIN32 src/platform/PortableUpdateWin.cpp src/core/PortablePackage.cpp src/core/UpdatePolicy.cpp)
+    target_include_directories(frame-portable-update PRIVATE src)
+    target_link_libraries(frame-portable-update PRIVATE Qt6::Core user32)
+    add_dependencies(frame frame-associations frame-portable-launcher frame-portable-update)
 endif()
 
 # --- QML module ---
@@ -147,6 +163,9 @@ qt_add_qml_module(frame
         qml/PlaybackInfo.qml
         qml/DeferredPlaybackInfo.qml
         qml/ShortcutGuide.qml
+        qml/UpdatePreferences.qml
+        qml/LocalPickerDialog.qml
+        qml/UpdateNotice.qml
         qml/DeferredShortcutGuide.qml
         qml/ToggleSwitch.qml
         qml/LoadingSpinner.qml
@@ -303,7 +322,7 @@ add_executable(test_keymap
     src/core/ThumbnailGenerator.cpp
 )
 target_include_directories(test_keymap PRIVATE src)
-target_link_libraries(test_keymap PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_keymap PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 add_test(NAME test_keymap COMMAND test_keymap)
 
 add_executable(test_menubuilder
@@ -320,7 +339,7 @@ add_executable(test_audiooverview
     src/core/ThumbnailGenerator.cpp
 )
 target_include_directories(test_audiooverview PRIVATE src)
-target_link_libraries(test_audiooverview PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_audiooverview PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test frame_offline_media)
 add_test(NAME test_audiooverview COMMAND test_audiooverview)
 set_tests_properties(test_audiooverview PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/tests)
 
@@ -334,7 +353,7 @@ add_executable(test_playlist
     src/core/ThumbnailGenerator.cpp
 )
 target_include_directories(test_playlist PRIVATE src src/core)
-target_link_libraries(test_playlist PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_playlist PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test frame_offline_media)
 # WORKING_DIRECTORY makes findAsset() (tests/test_playlist.cpp) resolve
 # assets/ relative to the source tree instead of the build tree, so ctest
 # passes for out-of-source builds in arbitrary locations (A29: WSL ext4).
@@ -352,7 +371,7 @@ add_executable(test_playlistsession tests/test_playlistsession.cpp
     src/core/PlayerController.cpp src/core/ClipboardCapture.cpp src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_playlistsession PRIVATE src)
 target_compile_definitions(test_playlistsession PRIVATE FRAME_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_playlistsession PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_playlistsession PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test frame_offline_media)
 add_test(NAME test_playlistsession COMMAND test_playlistsession
     -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_playlistsession.xml,junitxml"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -361,7 +380,7 @@ add_executable(test_preferences tests/test_preferences.cpp
     src/core/PlaybackPreferences.cpp src/core/SettingsStore.cpp
     src/core/PlayerController.cpp src/core/ClipboardCapture.cpp src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_preferences PRIVATE src)
-target_link_libraries(test_preferences PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_preferences PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 add_test(NAME test_preferences COMMAND test_preferences WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_medianame
@@ -374,13 +393,13 @@ add_test(NAME test_medianame COMMAND test_medianame)
 
 add_executable(test_thumbnails tests/test_thumbnails.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_thumbnails PRIVATE src)
-target_link_libraries(test_thumbnails PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_thumbnails PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 add_test(NAME test_thumbnails COMMAND test_thumbnails WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_postercache tests/test_postercache.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_postercache PRIVATE src)
 target_compile_definitions(test_postercache PRIVATE FRAME_QML_DIR="${CMAKE_SOURCE_DIR}/qml")
-target_link_libraries(test_postercache PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_postercache PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test frame_offline_media)
 add_test(NAME test_postercache COMMAND test_postercache WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_executable(test_filedialogs tests/test_filedialogs.cpp)
@@ -393,6 +412,17 @@ target_include_directories(test_singleinstance PRIVATE src)
 target_link_libraries(test_singleinstance PRIVATE Qt6::Core Qt6::Network Qt6::Test)
 add_test(NAME test_singleinstance COMMAND test_singleinstance
     -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_singleinstance.xml,junitxml")
+
+add_executable(test_releasechecker tests/test_releasechecker.cpp
+    src/core/ReleaseChecker.cpp src/core/UpdatePolicy.cpp src/core/PortablePackage.cpp)
+target_include_directories(test_releasechecker PRIVATE src)
+target_link_libraries(test_releasechecker PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
+add_test(NAME test_releasechecker COMMAND test_releasechecker)
+add_executable(test_updatehandoff tests/test_updatehandoff.cpp src/core/UpdateHandoff.cpp
+    src/core/SingleInstance.cpp src/core/ReleaseChecker.cpp src/core/UpdatePolicy.cpp)
+target_include_directories(test_updatehandoff PRIVATE src)
+target_link_libraries(test_updatehandoff PRIVATE Qt6::Core Qt6::Gui Qt6::Network Qt6::Test)
+add_test(NAME test_updatehandoff COMMAND test_updatehandoff)
 
 add_executable(test_logsanitizer tests/test_logsanitizer.cpp src/core/LogSanitizer.cpp)
 target_include_directories(test_logsanitizer PRIVATE src)
@@ -424,7 +454,7 @@ add_executable(test_playerobservations tests/test_playerobservations.cpp
     src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_playerobservations PRIVATE src)
 target_compile_definitions(test_playerobservations PRIVATE FRAME_QML_DIR="${CMAKE_SOURCE_DIR}/qml")
-target_link_libraries(test_playerobservations PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_playerobservations PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test frame_offline_media)
 add_test(NAME test_playerobservations COMMAND test_playerobservations
     -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_playerobservations.xml,junitxml"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -433,7 +463,7 @@ add_executable(test_eventdelivery tests/test_eventdelivery.cpp
     src/core/PlayerController.cpp src/core/ClipboardCapture.cpp
     src/core/TrackPreference.cpp)
 target_include_directories(test_eventdelivery PRIVATE src)
-target_link_libraries(test_eventdelivery PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_eventdelivery PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 add_test(NAME test_eventdelivery COMMAND test_eventdelivery
     -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_eventdelivery.xml,junitxml"
     WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -469,7 +499,7 @@ if(NOT APPLE)
         src/platform/SystemMediaControls.cpp src/platform/MediaSession.cpp ${FRAME_MEDIA_TEST_BACKEND})
     target_include_directories(test_desktopcontroller PRIVATE src)
     target_compile_definitions(test_desktopcontroller PRIVATE FRAME_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-    target_link_libraries(test_desktopcontroller PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test mpv ${FRAME_PLATFORM_LIBS})
+    target_link_libraries(test_desktopcontroller PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test frame_offline_media ${FRAME_PLATFORM_LIBS})
     if(WIN32 AND FRAME_ENABLE_RENDER_TESTS)
         add_test(NAME test_desktopcontroller COMMAND test_desktopcontroller
             -o -,txt -o "${CMAKE_CURRENT_BINARY_DIR}/test_desktopcontroller.xml,junitxml")
@@ -497,7 +527,7 @@ endif()
 add_executable(test_render_lifetime tests/test_render_lifetime.cpp
     src/core/MpvRenderItem.cpp src/core/PlayerController.cpp src/core/ClipboardCapture.cpp src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_render_lifetime PRIVATE src)
-target_link_libraries(test_render_lifetime PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_render_lifetime PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test frame_offline_media)
 if(FRAME_ENABLE_RENDER_TESTS)
     add_test(NAME test_render_lifetime COMMAND test_render_lifetime WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
@@ -505,7 +535,7 @@ endif()
 add_executable(test_startup_presentation tests/test_startup_presentation.cpp
     src/core/MpvRenderItem.cpp src/core/PlayerController.cpp src/core/ClipboardCapture.cpp src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)
 target_include_directories(test_startup_presentation PRIVATE src)
-target_link_libraries(test_startup_presentation PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test mpv)
+target_link_libraries(test_startup_presentation PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test frame_offline_media)
 if(FRAME_ENABLE_RENDER_TESTS)
     add_test(NAME test_startup_presentation COMMAND test_startup_presentation WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
@@ -513,7 +543,7 @@ endif()
 add_executable(test_clipboardcapture tests/test_clipboardcapture.cpp
     src/core/ClipboardCapture.cpp)
 target_include_directories(test_clipboardcapture PRIVATE src)
-target_link_libraries(test_clipboardcapture PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_clipboardcapture PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 add_test(NAME test_clipboardcapture COMMAND test_clipboardcapture WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 if(TARGET Qt6::QOffscreenIntegrationPlugin)
     # The staged Windows app deploys only qwindows.dll; this test deliberately
@@ -526,7 +556,7 @@ add_executable(test_playback_requests tests/test_playback_requests.cpp
     src/core/PlayerController.cpp src/core/ClipboardCapture.cpp
     src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp src/input/ShortcutManager.cpp)
 target_include_directories(test_playback_requests PRIVATE src)
-target_link_libraries(test_playback_requests PRIVATE Qt6::Core Qt6::Gui Qt6::Test mpv)
+target_link_libraries(test_playback_requests PRIVATE Qt6::Core Qt6::Gui Qt6::Test frame_offline_media)
 # Windows can lose Qt text output from captured pipes; retain assertions in
 # a JUnit file as well as the ordinary console logger.
 add_test(NAME test_playback_requests COMMAND test_playback_requests -o -,txt

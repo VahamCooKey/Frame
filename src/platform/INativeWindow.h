@@ -94,6 +94,7 @@ public:
     Q_INVOKABLE virtual QString openShaderFileDialog() const = 0;
     Q_INVOKABLE virtual QString openSubtitleFileDialog() const = 0;
     Q_INVOKABLE virtual QString openFolderDialog() const = 0;
+    virtual void cancelFileDialog() {}
 
     // F45. Plain QClipboard on every platform so far, but it stays on the
     // seam because this is the system-integration surface QML talks to.

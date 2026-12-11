@@ -227,12 +227,18 @@ void TestPreferences::resetPublishesDefaultsAndKeepsSessionData()
     settings.setValue("interface/playlistMotion", QStringLiteral("on"));
     settings.setValue("audio/delayDefault", 0.8);
     settings.setValue("custom/setting", 12);
+    settings.setValue("updates/mode", QStringLiteral("offline"));
+    settings.setValue("updates/lastOffMode", QStringLiteral("offline"));
+    settings.setValue("updates/frequency", QStringLiteral("monthly"));
     QSignalSpy changes(&settings, &SettingsStore::settingChanged);
     QSignalSpy reset(&settings, &SettingsStore::settingsReset);
     QSignalSpy shaders(&settings, &SettingsStore::appliedShadersChanged);
     settings.resetAllSettings();
     QCOMPARE(reset.count(), 1);
     QCOMPARE(shaders.count(), 1);
+    QCOMPARE(settings.value("updates/mode").toString(), QStringLiteral("offline"));
+    QCOMPARE(settings.value("updates/lastOffMode").toString(), QStringLiteral("offline"));
+    QCOMPARE(settings.value("updates/frequency").toString(), QStringLiteral("monthly"));
     QCOMPARE(changes.count(), SettingsStore::defaults().size() + 1);
     for (const auto &change : changes) {
         const QString key = change[0].toString();
@@ -268,6 +274,7 @@ void TestPreferences::cacheDefaultRestoresInitializedBackend()
 void TestPreferences::startupAndResetApplyLiveDefaults()
 {
     SettingsStore settings;
+    settings.setValue("audio/device", QStringLiteral("null"));
     settings.setValue("audio/delayDefault", 0.25);
     settings.setValue("subtitles/delayDefault", -0.5);
     settings.setValue("video/aspectOverride", QStringLiteral("4:3"));
@@ -276,17 +283,17 @@ void TestPreferences::startupAndResetApplyLiveDefaults()
     settings.setValue("subtitles/fontSize", 70);
     settings.setValue("general/screenshotDirectory", m_profile.path());
     PlayerController player;
-    QSignalSpy commands(&player, &PlayerController::commandFinished);
     PlaybackPreferences preferences(&settings, &player);
-    QTRY_VERIFY(commands.count() >= 23);
-    for (const auto &command : commands)
-        QVERIFY2(command[1].toBool(), qPrintable(command[2].toString()));
+    QTRY_COMPARE(player.mpvProperty("audio-device").toString(), QStringLiteral("null"));
     QTRY_VERIFY(optionClose(player.mpvProperty("audio-delay"), 0.25));
     QTRY_VERIFY(optionClose(player.mpvProperty("sub-delay"), -0.5));
     QTRY_VERIFY(optionClose(player.mpvProperty("video-aspect-override"), 4.0 / 3.0));
     QTRY_VERIFY(player.mpvProperty("deinterlace").toBool());
     QTRY_COMPARE(player.mpvProperty("loop-playlist").toString(), QStringLiteral("inf"));
+    QTRY_COMPARE(player.mpvProperty("sub-font-size").toInt(), 70);
+    QTRY_COMPARE(player.mpvProperty("screenshot-directory").toString(), m_profile.path());
     settings.resetAllSettings();
+    QTRY_COMPARE(player.mpvProperty("audio-device").toString(), QStringLiteral("auto"));
     QTRY_VERIFY(optionClose(player.mpvProperty("audio-delay"), 0.0));
     QTRY_VERIFY(optionClose(player.mpvProperty("sub-delay"), 0.0));
     QTRY_VERIFY(player.mpvProperty("video-aspect-override").toDouble() < 0.0);

@@ -145,6 +145,12 @@ PlaybackPreferences::PlaybackPreferences(SettingsStore *settings, PlayerControll
       m_initialCacheBytes(player->mpvProperty(QStringLiteral("demuxer-max-bytes"))),
       m_initialHwdec(player->mpvProperty(QStringLiteral("hwdec")))
 {
+    connect(player, &PlayerController::offlineChanged, this, [this] {
+        applySetting(QStringLiteral("general/screenshotDirectory"));
+        applySetting(QStringLiteral("general/screenshotTemplate"));
+        applySetting(QStringLiteral("audio/device"));
+        applyShaders();
+    });
     connect(settings, &SettingsStore::settingChanged, this, [this](const QString &key) {
         applySetting(key);
         if (key == "video/aspectOverride" || key == "audio/delayDefault" || key == "subtitles/delayDefault")

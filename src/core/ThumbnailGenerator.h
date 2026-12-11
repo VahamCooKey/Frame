@@ -54,6 +54,7 @@ public:
     // Cancels active/trailing work and queued cache deliveries, preserving
     // reusable poster images. No obsolete capture publishes after this call.
     Q_INVOKABLE void clear();
+    Q_INVOKABLE void setOffline(bool offline);
 
     // Cached observations only: false/empty until worker validation completes.
     // These getters never stat/canonicalize and do NOT establish freshness.
@@ -100,6 +101,7 @@ signals:
     void metadataChanged();
 
 private:
+    bool m_offline = false;
     friend class TestThumbnails;
     explicit ThumbnailGenerator(ThumbnailMetadataLookup lookup, QObject *parent = nullptr);
     struct CaptureRequest {

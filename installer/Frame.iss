@@ -33,7 +33,7 @@ Name: "defaultvideo"; Description: "Use Frame for all supported video files"
 Name: "defaultaudio"; Description: "Also use Frame for audio files"; Flags: unchecked
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+Source: "{#StageDir}\*"; DestDir: "{app}"; Excludes: "frame-portable.ini,frame-portable.files.json,frame-portable-update.exe,frame-portable-launcher.exe"; Flags: recursesubdirs ignoreversion
 Source: "..\build\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 ; The folder is versioned because Explorer caches icons by path and index;
 ; a redrawn icon at the same path would keep showing the old artwork.
@@ -42,6 +42,9 @@ Source: "..\assets\file-icons\Inter-OFL.txt"; DestDir: "{app}\icons\3"; Flags: i
 Source: "..\assets\app.ico"; DestDir: "{app}"; DestName: "Frame.ico"; Flags: ignoreversion
 
 [InstallDelete]
+Type: files; Name: "{app}\frame-portable.ini"
+Type: files; Name: "{app}\frame-portable.files.json"
+Type: files; Name: "{app}\frame-portable-update.exe"
 Type: files; Name: "{app}\icons\*.ico"
 Type: files; Name: "{app}\icons\Inter-OFL.txt"
 Type: filesandordirs; Name: "{app}\icons\2"
@@ -62,6 +65,89 @@ Filename: "{app}\frame-associations.exe"; Parameters: "--restore"; Flags: runhid
 
 [Code]
 function NeedsVCRedist: Boolean; forward;
+
+var
+  UpdateModePage, UpdateFrequencyPage: TInputOptionWizardPage;
+  PreviousUpdateMode, PreviousFrequency: String;
+
+function ValidUpdateMode(const Value: String): Boolean;
+begin
+  Result := (Value = 'automatic') or (Value = 'notify') or (Value = 'offline') or (Value = 'keep');
+end;
+
+function ValidUpdateFrequency(const Value: String): Boolean;
+begin
+  Result := (Value = 'daily') or (Value = 'weekly') or (Value = 'monthly') or (Value = 'keep');
+end;
+
+function InitializeSetup: Boolean;
+begin
+  Result := ValidUpdateMode(ExpandConstant('{param:UPDATEMODE|keep}')) and
+    ValidUpdateFrequency(ExpandConstant('{param:UPDATEFREQUENCY|keep}'));
+  if not Result then
+    SuppressibleMsgBox('Choose automatic, notify or offline for UPDATEMODE and daily, weekly or monthly for UPDATEFREQUENCY.', mbError, MB_OK, IDOK);
+end;
+
+procedure InitializeWizard;
+var
+  Prefs, Mode, Frequency: String;
+begin
+  Prefs := ExpandConstant('{userappdata}\Frame\Frame.ini');
+  if not FileExists(Prefs) then Prefs := ExpandConstant('{userappdata}\GDPlayer\GDPlayer.ini');
+  PreviousUpdateMode := GetIniString('settings', 'updates\mode', 'automatic', Prefs);
+  PreviousFrequency := GetIniString('settings', 'updates\frequency', 'daily', Prefs);
+  Mode := ExpandConstant('{param:UPDATEMODE|keep}');
+  Frequency := ExpandConstant('{param:UPDATEFREQUENCY|keep}');
+  if Mode = 'keep' then Mode := PreviousUpdateMode;
+  if Frequency = 'keep' then Frequency := PreviousFrequency;
+
+  UpdateModePage := CreateInputOptionPage(wpSelectTasks, 'Frame updates',
+    'How should Frame handle updates from GitHub?',
+    'You can change this in Settings > General > Updates.', True, False);
+  UpdateModePage.Add('Automatic (download in the background and ask before installing)');
+  UpdateModePage.Add('Notify me (ask before downloading)');
+  UpdateModePage.Add('Fully offline (local files only)');
+  if Mode = 'offline' then UpdateModePage.SelectedValueIndex := 2
+  else if Mode = 'notify' then UpdateModePage.SelectedValueIndex := 1
+  else UpdateModePage.SelectedValueIndex := 0;
+
+  UpdateFrequencyPage := CreateInputOptionPage(UpdateModePage.ID, 'Check frequency',
+    'How often should Frame check for a new version?',
+    'Applies whenever Automatic or Notify me is enabled.', True, False);
+  UpdateFrequencyPage.Add('Daily');
+  UpdateFrequencyPage.Add('Weekly');
+  UpdateFrequencyPage.Add('Monthly');
+  if Frequency = 'monthly' then UpdateFrequencyPage.SelectedValueIndex := 2
+  else if Frequency = 'weekly' then UpdateFrequencyPage.SelectedValueIndex := 1
+  else UpdateFrequencyPage.SelectedValueIndex := 0;
+end;
+
+procedure ApplyUpdateChoices;
+var
+  Mode, Frequency: String;
+  ResultCode: Integer;
+begin
+  Mode := ExpandConstant('{param:UPDATEMODE|keep}');
+  Frequency := ExpandConstant('{param:UPDATEFREQUENCY|keep}');
+  if not WizardSilent then begin
+    case UpdateModePage.SelectedValueIndex of
+      1: Mode := 'notify';
+      2: Mode := 'offline';
+    else Mode := 'automatic';
+    end;
+    case UpdateFrequencyPage.SelectedValueIndex of
+      1: Frequency := 'weekly';
+      2: Frequency := 'monthly';
+    else Frequency := 'daily';
+    end;
+    if Mode = PreviousUpdateMode then Mode := 'keep';
+    if Frequency = PreviousFrequency then Frequency := 'keep';
+  end;
+  if (Mode = 'keep') and (Frequency = 'keep') then Exit;
+  if (not Exec(ExpandConstant('{app}\frame.exe'), '--installer-updates ' + Mode + ' ' + Frequency,
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+    RaiseException('Frame could not save the selected update preferences.');
+end;
 
 procedure SHChangeNotify(EventId: Integer; Flags: Cardinal; Item1, Item2: Integer);
   external 'SHChangeNotify@shell32.dll stdcall';
@@ -92,6 +178,7 @@ begin
         or ((ResultCode <> 0) and (ResultCode <> 3010)) then
       RaiseException('Microsoft Visual C++ runtime installation did not complete.');
   end;
+  ApplyUpdateChoices;
   Selection := '';
   if WizardSilent then begin
     { Silent deployments must explicitly request changing user defaults. }

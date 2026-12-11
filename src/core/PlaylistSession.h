@@ -55,6 +55,7 @@ public:
     // Appends local media passively; playlist-current-pos restores selection
     // without loading, seeking, folder expansion or unpause. A later explicit
     // Play action activates that occurrence through PlayerController.
+    void setOwnsSavedSession(bool owns) { m_ownsSavedSession = owns; }
     bool restoreIfEmpty(bool explicitLaunch);
     Q_INVOKABLE bool saveNow();
     // Connect before PlayerController::prepareForShutdown on aboutToQuit.
@@ -93,7 +94,7 @@ private:
     bool actionComplete(const QVariantList &queue) const;
     QVariantList liveQueue() const;
     static int indexOfId(const QVariantList &queue, const QString &id);
-    static QString localMediaPath(const QString &path);
+    QString localMediaPath(const QString &path) const;
 
     PlayerController *m_player;
     SettingsStore *m_settings;
@@ -106,6 +107,7 @@ private:
     QString m_currentId;
     bool m_restoreEnabled{false};
     bool m_startupDecided{false};
+    bool m_ownsSavedSession{true};
     bool m_restoring{false};
     bool m_finished{false};
     int m_restoreCount{0};

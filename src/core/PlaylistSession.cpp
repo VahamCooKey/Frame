@@ -367,9 +367,13 @@ void PlaylistSession::synchronizeQueue(const QVariantList &queue)
         const QString id = entryId(queue.at(i));
         if (id.isEmpty()) continue;
         QString file = values.value(QStringLiteral("filename")).toString();
-        const QUrl url(file);
-        if (url.isLocalFile()) file = QDir::cleanPath(url.toLocalFile());
-        else if (url.scheme().size() < 2) file = QDir::fromNativeSeparators(file);
+        if (!m_player->offline()) {
+            const QUrl url(file);
+            if (url.isLocalFile()) file = QDir::cleanPath(url.toLocalFile());
+            else if (url.scheme().size() < 2) file = QDir::fromNativeSeparators(file);
+        }
+        const QString local = localMediaPath(file);
+        if (m_player->offline() && !local.isEmpty()) file = local;
         values.insert(QStringLiteral("filename"), file);
         values.insert(QStringLiteral("entryId"), id);
         values.insert(QStringLiteral("queueIndex"), int(i));
@@ -380,7 +384,6 @@ void PlaylistSession::synchronizeQueue(const QVariantList &queue)
         // Cache availability until the file is explicitly retried/loaded.
         // This runs on queue changes, never on playback position updates.
         const auto previous = entryForId(id);
-        const QString local = localMediaPath(file);
         const bool loaded = !m_player->currentFile().isEmpty() && file == m_player->currentFile();
         const bool missing = !local.isEmpty() && !loaded && (previous.isEmpty()
             ? !QFileInfo::exists(local) : previous.value(QStringLiteral("missing")).toBool());
@@ -482,13 +485,17 @@ void PlaylistSession::updateView()
     emit modelUpdated();
 }
 
-QString PlaylistSession::localMediaPath(const QString &path)
+QString PlaylistSession::localMediaPath(const QString &path) const
 {
     QString local = path;
-    const QUrl url(path);
-    if (url.isLocalFile()) local = url.toLocalFile();
-    else if (url.scheme().size() > 1) return {}; // Includes all streams and mpv pseudo protocols.
-    local = QDir::fromNativeSeparators(local);
+    if (m_player && m_player->offline()) {
+        local = m_player->playbackPath(path);
+    } else {
+        const QUrl url(path);
+        if (url.isLocalFile()) local = url.toLocalFile();
+        else if (url.scheme().size() > 1) return {}; // Includes all streams and mpv pseudo protocols.
+        local = QDir::fromNativeSeparators(local);
+    }
     if (!QDir::isAbsolutePath(local) || local.startsWith(QStringLiteral("//"))) return {};
     static const QSet<QString> suffixes{
         QStringLiteral("mkv"), QStringLiteral("mp4"), QStringLiteral("m4v"), QStringLiteral("avi"),
@@ -504,11 +511,13 @@ QString PlaylistSession::localMediaPath(const QString &path)
 
 bool PlaylistSession::restoreIfEmpty(bool explicitLaunch)
 {
-    if (m_startupDecided) return false;
+    if (m_startupDecided || !m_ownsSavedSession) return false;
     m_startupDecided = true;
     if (explicitLaunch || !m_restoreEnabled || !m_player || !liveQueue().isEmpty()
         || !m_player->currentFile().isEmpty()) return false;
-    QFile file(m_sessionFile);
+    const QString sessionFile = m_player->playbackPath(m_sessionFile);
+    if (sessionFile.isEmpty()) return false;
+    QFile file(sessionFile);
     if (!file.open(QIODevice::ReadOnly)) return false;
     if (file.size() > kMaxSessionBytes) return false;
     const auto document = QJsonDocument::fromJson(file.readAll());
@@ -545,6 +554,8 @@ bool PlaylistSession::saveNow()
 {
     m_saveTimer.stop();
     if (!m_startupDecided || !m_restoreEnabled || m_restoring || m_finished) return false;
+    const QString sessionFile = m_player ? m_player->playbackPath(m_sessionFile) : m_sessionFile;
+    if (sessionFile.isEmpty()) return false;
     // The final 16ms coalesced playlist notification can still be pending
     // when the window closes. Persist the engine's completed order now.
     synchronizeQueue(liveQueue());
@@ -565,11 +576,11 @@ bool PlaylistSession::saveNow()
         {QStringLiteral("version"), 1}, {QStringLiteral("entries"), entries},
         {QStringLiteral("selectedIndex"), selectedIndex}}).toJson(QJsonDocument::Compact);
     if (json == m_lastSaved) return true;
-    if (!QDir().mkpath(QFileInfo(m_sessionFile).absolutePath())) {
+    if (!QDir().mkpath(QFileInfo(sessionFile).absolutePath())) {
         emit errorOccurred(QStringLiteral("Could not save the playlist session."));
         return false;
     }
-    QSaveFile file(m_sessionFile);
+    QSaveFile file(sessionFile);
     if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit()) {
         emit errorOccurred(QStringLiteral("Could not save the playlist session."));
         return false;

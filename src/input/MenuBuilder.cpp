@@ -274,6 +274,7 @@ void MenuBuilder::watchFiles(const QStringList &paths)
 
         connect(m_watcher, &QFileSystemWatcher::fileChanged, this,
                 [this](const QString &path) {
+                    if (!m_watched.contains(path)) return;
                     // Editors often delete-and-recreate on save, which drops
                     // the watch; re-add unconditionally when the file is back.
                     if (QFile::exists(path) && !m_watcher->files().contains(path))
@@ -289,6 +290,8 @@ void MenuBuilder::watchFiles(const QStringList &paths)
         });
     }
 
+    for (const QString &path : m_watcher->files())
+        if (!m_watched.contains(path)) m_watcher->removePath(path);
     for (const QString &path : m_watched) {
         if (QFile::exists(path) && !m_watcher->files().contains(path))
             m_watcher->addPath(path);

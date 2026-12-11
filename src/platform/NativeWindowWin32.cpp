@@ -32,11 +32,19 @@
 #include <QLocale>
 #include <QProcess>
 #include <QQuickWindow>
+#include <QScopedValueRollback>
 #include <QTimer>
 
 #include <algorithm>
 
 namespace {
+thread_local IFileDialog *activeFileDialog = nullptr;
+
+HRESULT showFileDialog(IFileDialog *dialog, HWND owner)
+{
+    QScopedValueRollback<IFileDialog *> current(activeFileDialog, dialog);
+    return dialog->Show(owner);
+}
 
 // Plain 1px-tall black window that covers the row the main window leaves
 // uncovered in fullscreen. It presents no swapchain of its own, so it is
@@ -108,7 +116,7 @@ QStringList openFileDialog(HWND owner, const wchar_t *title,
     dialog->SetFileTypeIndex(1);
 
     QStringList paths;
-    if (SUCCEEDED(dialog->Show(owner))) {
+    if (SUCCEEDED(showFileDialog(dialog, owner))) {
         if (allowMultiple) {
             IShellItemArray *items = nullptr;
             if (SUCCEEDED(dialog->GetResults(&items))) {
@@ -633,6 +641,11 @@ QString NativeWindowWin32::openSubtitleFileDialog() const
     return paths.isEmpty() ? QString() : paths.first();
 }
 
+void NativeWindowWin32::cancelFileDialog()
+{
+    if (activeFileDialog) activeFileDialog->Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+}
+
 QString NativeWindowWin32::openFolderDialog() const
 {
     const HRESULT initResult = CoInitializeEx(
@@ -663,7 +676,7 @@ QString NativeWindowWin32::openFolderDialog() const
         ? reinterpret_cast<HWND>(m_window->winId())
         : nullptr;
     QString path;
-    if (SUCCEEDED(dialog->Show(owner))) {
+    if (SUCCEEDED(showFileDialog(dialog, owner))) {
         IShellItem *item = nullptr;
         if (SUCCEEDED(dialog->GetResult(&item))) {
             path = pathOfShellItem(item);

@@ -16,6 +16,10 @@ mkdir -p "$stage/DEBIAN" "$stage/opt/frame" "$stage/usr/bin" \
     "$stage/usr/share/applications" "$stage/usr/share/icons/hicolor/scalable/apps" \
     "$stage/usr/share/doc/frame"
 
+install -m 0644 "$root/installer/linux/templates" "$stage/DEBIAN/templates"
+install -m 0755 "$root/installer/linux/config" "$root/installer/linux/postinst" \
+    "$root/installer/linux/postrm" "$stage/DEBIAN/"
+
 install -m 0755 "$build_dir/frame" "$stage/opt/frame/frame"
 # Ship the verified client-side race fix privately, not into the system library
 # directory. Refuse to silently build a package with the affected dependency.
@@ -57,7 +61,7 @@ Section: video
 Priority: optional
 Architecture: $arch
 Maintainer: VahamCooKey
-Depends: libmpv2, libqt6core6t64, libqt6gui6, libqt6network6, libqt6dbus6, libqt6qml6, libqt6quick6, libqt6quickcontrols2-6, libqt6svg6, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-workerscript, qml6-module-qtqml-models
+Depends: debconf (>= 0.5) | debconf-2.0, libmpv2, libqt6core6t64, libqt6gui6, libqt6network6, libqt6dbus6, libqt6qml6, libqt6quick6, libqt6quickcontrols2-6, libqt6svg6, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-dialogs, qml6-module-qtquick-layouts, qml6-module-qtquick-window, qml6-module-qtqml-workerscript, qml6-module-qtqml-models
 Description: A calm place to watch your videos
  Frame plays local video files and stream URLs with subtitles,
  playlists, and familiar playback controls.

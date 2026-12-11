@@ -109,6 +109,8 @@ private slots:
     void restoreRejectsStreamsFoldersAndPlaylistFiles();
     void preferenceResetDisablesRestore();
     void finishFlushesAndStopsPersistence();
+    void secondaryWindowNeverOverwritesSession();
+    void sharedRecentFilesAndWindowPreference();
     void finishCancelsQueuedActions();
     void chapterSeekPreservesPause();
     void qmlPlaylistKeyboardFilterAndDrag();
@@ -148,6 +150,43 @@ void TestPlaylistSession::restoreDefaultsOff()
     QVERIFY(ids(player).isEmpty());
     QVERIFY(!session.saveNow());
     QCOMPARE(contents(path), before);
+}
+
+void TestPlaylistSession::secondaryWindowNeverOverwritesSession()
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath("session.json");
+    writeSession(path, {sample(), sample()}, 1);
+    const QByteArray saved = contents(path);
+    SettingsStore settings;
+    settings.setValue("general/restorePlaylist", true);
+    PlayerController player;
+    PlaylistSession secondary(&player, &settings, path);
+    secondary.setOwnsSavedSession(false);
+    QVERIFY(!secondary.restoreIfEmpty(false));
+    QVERIFY(ids(player).isEmpty());
+    player.playlistAppendFiles({sample()}, false);
+    QTRY_COMPARE(secondary.rowCount(), 1);
+    QVERIFY(!secondary.saveNow());
+    secondary.finish();
+    QCOMPARE(contents(path), saved);
+}
+
+void TestPlaylistSession::sharedRecentFilesAndWindowPreference()
+{
+    SettingsStore first, second;
+    QVERIFY(!first.flag("general/singleInstance"));
+    first.setValue("general/singleInstance", true);
+    QVERIFY(second.flag("general/singleInstance"));
+    first.resetSetting("general/singleInstance");
+    QVERIFY(!second.flag("general/singleInstance"));
+    first.clearRecentFiles();
+    first.addRecent("a.mp4");
+    second.addRecent("b.mp4");
+    first.addRecent("a.mp4");
+    QCOMPARE(second.recentFiles(), QVariantList({"a.mp4", "b.mp4"}));
+    second.clearRecentFiles();
+    QVERIFY(first.recentFiles().isEmpty());
 }
 
 void TestPlaylistSession::duplicateIdsPreservePlayingAndFocus()
