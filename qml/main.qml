@@ -1649,7 +1649,8 @@ Window {
         // runs the full height beside them.
         anchors.right: root.theaterDocked ? playlistDrawer.left : parent.right
         anchors.bottom: parent.bottom
-        height: root.theaterLayout ? 72 : 96
+        // Theater keeps its fixed 72 px band; the stacked time floats above it.
+        height: root.theaterLayout ? 72 : 96 + (osd.timeStacked ? 16 : 0)
         onFullscreenRequested: root.requestFullscreenToggle()
         onPlaylistRequested: root.togglePlaylist()
         onOpenSubtitleRequested: root.openSubtitleDialog()
