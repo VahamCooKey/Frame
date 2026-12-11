@@ -30,6 +30,9 @@ Item {
     readonly property string currentAudioLabel: loader.item ? loader.item.currentAudioLabel : ""
     readonly property string currentSubtitleLabel: loader.item ? loader.item.currentSubtitleLabel : ""
     readonly property var aspectLabels: loader.item ? loader.item.aspectLabels : []
+    // True when the time sits above the seek bar (narrow window); main.qml
+    // gives the overlay that much more height.
+    readonly property bool timeStacked: loader.item ? loader.item.timeStacked : false
     function speedLabel(rate) { return loader.item ? loader.item.speedLabel(rate) : "" }
 
     signal fullscreenRequested()

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+. /usr/share/debconf/confmodule
+
+# debconf tracks each seen question, including across package upgrades.
+# Users upgrading from a version that predates these questions see them once.
+if [ "$1" = configure ] || [ "$1" = reconfigure ]; then
+    db_input high frame/update-mode || [ "$?" -eq 30 ]
+    db_input high frame/update-frequency || [ "$?" -eq 30 ]
+    db_go || [ "$?" -eq 30 ]
+fi

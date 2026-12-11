@@ -5,11 +5,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
   linux:
     name: Ubuntu 26.04 build, tests, and playback
     runs-on: ubuntu-24.04
@@ -18,12 +22,15 @@ jobs:
       - name: Install build tools and Qt
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build meson curl patch pkg-config libmpv-dev qt6-base-dev qt6-declarative-dev qt6-svg-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs qml6-module-qtquick-layouts qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtqml-models libxcb-cursor0 dbus-daemon xvfb xauth
+          DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential cmake ninja-build meson curl patch pkg-config libmpv-dev qt6-base-dev qt6-declarative-dev qt6-svg-dev qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-dialogs qml6-module-qtquick-layouts qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtqml-models libxcb-cursor0 dbus-daemon xvfb xauth xdotool python3
       - uses: actions/checkout@v4
       - name: Build private audio runtime with upstream deadlock fix
         run: |
           bash scripts/bootstrap-pipewire.sh
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/third_party/pipewire-linux" >> "$GITHUB_ENV"
+      - name: Verify tag matches the app version
+        if: github.ref_type == 'tag'
+        run: grep -Fq "project(Frame VERSION ${GITHUB_REF_NAME#v} " CMakeLists.txt
       - name: Build
         run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build-linux --parallel 2
       - name: Test
@@ -44,6 +51,33 @@ jobs:
           QT_XCB_GL_INTEGRATION: xcb_glx
           XDG_RUNTIME_DIR: /tmp/runtime-frame
         run: xvfb-run -a build-linux/test_startup_presentation
+      - name: Update notices and independent player windows
+        run: xvfb-run -a python3 tests/test_update_playback.py build-linux/frame assets/test/sample.mkv
+      - name: Build Ubuntu package
+        run: bash scripts/package-deb.sh build-linux
+      - name: Install and smoke-test package
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          QT_XCB_GL_INTEGRATION: xcb_glx
+          XDG_RUNTIME_DIR: /tmp/runtime-frame
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          dpkg -i build/frame_*_amd64.deb
+          grep -Fx 'mode=automatic' /etc/frame/update-defaults.ini
+          grep -Fx 'frequency=daily' /etc/frame/update-defaults.ini
+          printf '%s\n' 'frame frame/update-mode select offline' 'frame frame/update-frequency select monthly' | debconf-set-selections
+          dpkg-reconfigure -f noninteractive frame
+          dpkg -i build/frame_*_amd64.deb
+          grep -Fx 'mode=offline' /etc/frame/update-defaults.ini
+          grep -Fx 'frequency=monthly' /etc/frame/update-defaults.ini
+          cmp assets/input.conf /opt/frame/input.conf
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          xvfb-run -a frame --selftest assets/test/sample.mkv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Frame-Ubuntu-26.04-amd64
+          path: build/frame_*_amd64.deb
+          if-no-files-found: error
 
   windows:
     name: Windows build, tests, and playback
@@ -69,6 +103,10 @@ jobs:
           $vulkanBin = Join-Path $runtimeDir 'VulkanRT-X64-1.4.350.0-Components\x64'
           if (-not (Test-Path -LiteralPath (Join-Path $vulkanBin 'vulkan-1.dll'))) { throw 'Vulkan loader was not installed' }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $vulkanBin
+      - name: Verify tag matches the app version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: if ((Get-Content CMakeLists.txt | Select-String '^project\(Frame VERSION ([0-9.]+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }) -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw 'Tag does not match CMake project version' }
       - name: Build and test
         shell: pwsh
         run: ./scripts/check.ps1 -SkipSelftest
@@ -83,3 +121,43 @@ jobs:
           $env:PATH = "$PWD/third_party/Qt/6.8.3/msvc2022_64/bin;$env:PATH"
           ./build/Release/test_startup_presentation.exe | Out-Host
           if ($LASTEXITCODE -ne 0) { throw 'First-frame startup regression failed' }
+      - name: Create portable package
+        id: portable
+        shell: pwsh
+        run: ./scripts/package.ps1
+      - name: Build Windows setup
+        shell: pwsh
+        run: |
+          $env:FRAME_VERSION = (Get-Item 'build/Release/frame.exe').VersionInfo.ProductVersion
+          Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile 'build/vc_redist.x64.exe'
+          $signature = Get-AuthenticodeSignature 'build/vc_redist.x64.exe'
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft') { throw 'Visual C++ runtime signature validation failed' }
+          $package = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          $compiler = Join-Path $env:RUNNER_TEMP 'frame-inno'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $package
+          if ((Get-FileHash $package).Hash -ine 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup digest mismatch' }
+          $process = Start-Process $package -ArgumentList '/PORTABLE=1','/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',('/DIR="' + $compiler + '"') -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { throw 'Could not extract the Inno Setup compiler' }
+          $iscc = Join-Path $compiler 'ISCC.exe'
+          & $iscc installer/Frame.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+      - name: Verify Windows install and file integration
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -Installer "build/Frame-Setup-$((Get-Item 'build/Release/frame.exe').VersionInfo.ProductVersion).exe"
+      - name: Collect Windows test and installer diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Frame-installer-diagnostics
+          path: |
+            build/test_releasechecker.xml
+            ~/AppData/Roaming/Frame/logs/*.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.portable.outcome == 'success' }}
+        with:
+          name: Frame-Windows-x64
+          path: |
+            build/Frame-*-win-x64.zip
+            build/Frame-Setup-*.exe
+          if-no-files-found: error

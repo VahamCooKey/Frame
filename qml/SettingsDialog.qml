@@ -30,6 +30,9 @@ Item {
     // Search metadata stays available without constructing every settings pane.
     // Labels match the rows; keywords include descriptions and familiar aliases.
     readonly property var settingsIndex: [
+        { pane: kGeneral, group: "Updates", label: "Automatic updates", keywords: "notify offline downloads GitHub install mode network" },
+        { pane: kGeneral, group: "Updates", label: "Check frequency", keywords: "updates daily weekly monthly schedule" },
+        { pane: kGeneral, group: "Updates", label: "Check for updates", keywords: "version releases GitHub installer" },
         { pane: kGeneral, group: "Continue watching", key: "general/resumeEnabled", label: "Remember playback position", keywords: "resume continue watching pick up where you left off" },
         { pane: kGeneral, group: "Files and playlist", key: "general/folderAutoEnqueue", label: "Add videos from the same folder", keywords: "automatically build playlist open video scan enqueue" },
         { pane: kGeneral, group: "Files and playlist", key: "general/singleInstance", label: "Open videos in this window", keywords: "single instance running new window next launch" },
@@ -115,7 +118,7 @@ Item {
         if (names) return names[String(v)] !== undefined ? names[String(v)] : ""
         return v === undefined || v === null ? "" : String(v)
     }
-    readonly property var categoryLabels: ["Playback", "Video", "Audio", "Subtitles", "Appearance", "Shortcuts", "Advanced"]
+    readonly property var categoryLabels: ["General", "Video", "Audio", "Subtitles", "Appearance", "Shortcuts", "Advanced"]
     // Line icons for the navigation, indexed like categoryLabels.
     readonly property var categoryIcons: ["nav-playback", "nav-video", "nav-audio", "nav-subtitles",
                                           "nav-appearance", "nav-shortcuts", "nav-advanced"]

@@ -3,6 +3,8 @@ import QtQuick
 Column {
     id: root
     spacing: 28
+    onVisibleChanged: if (visible && typeof Player.refreshAudioDevices === "function") Player.refreshAudioDevices()
+    Component.onCompleted: if (visible && typeof Player.refreshAudioDevices === "function") Player.refreshAudioDevices()
     readonly property bool selectedDeviceAvailable: deviceOptions.some(
         option => String(option.value) === String(deviceDropdown.value) && !option.unavailable)
     readonly property var deviceOptions: {

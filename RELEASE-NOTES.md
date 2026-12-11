@@ -1,9 +1,8 @@
-# Frame 0.8.1
+# Frame 0.9.0
 
-- **Check for updates** now sits in the right-click menu, just above Settings. Before, it was hidden inside More → About Frame.
+- Choose **Automatic**, **Notify me** or **Fully offline** in the installer. Pick daily, weekly or monthly checks there or later in **Settings → General → Updates**. New installations use Automatic and Daily.
+- Automatic downloads the matching package from GitHub Releases in the background and verifies it. Frame offers to install it before playback on a later startup. Notify me lets you download, postpone for one day or silence that version. Fully offline keeps playback local and stops online requests.
+- Open a video from Explorer, Finder or your Linux file manager while another video is playing or paused. The new video opens in its own window. Select several files at once to open them as one playlist.
+- Windows Setup, the Windows portable ZIP, Ubuntu 26.04 and Apple Silicon macOS each have a matching package. The macOS installer is unsigned.
 
-Coming from 0.8.0? Right-click the picture and choose **Check for updates**, or run the new setup over your install. Your settings stay.
-
-Coming from 1.0.0 or 1.0.1? The update checker in those versions will not offer 0.8.1, so download it by hand this once and run the setup over your install.
-
-Download the Windows setup, the portable ZIP, or the Ubuntu 26.04 package below. Frame is free under the GPL v3. A commercial license is available for closed-source and paid products; see COMMERCIAL-LICENSE.md.
+If you use 0.8.1, choose **Check for updates** in Frame’s right-click menu after 0.9.0 is released. If you have an older build labeled 1.0.0 or 1.0.1, download the matching installer directly.

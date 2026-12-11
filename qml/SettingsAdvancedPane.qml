@@ -45,6 +45,7 @@ Column {
             description: "Open the folder containing the playback log."
             FlatButton {
                 label: "Open"
+                enabled: !Player.offline || Player.allowsSource(Settings.logDirectory())
                 onActivated: Settings.openLogFolder()
             }
         }
@@ -67,7 +68,7 @@ Column {
         title: "Reset"
         SettingRow {
             label: "Reset preferences"
-            description: "Apply defaults now and clear saved shaders. History, bookmarks, shortcuts, and media files are kept. The font engine changes after restart."
+            description: "Restore player defaults and clear saved shaders. Manage update preferences in General. The font engine changes after restart."
             FlatButton {
                 label: "Reset"
                 danger: true

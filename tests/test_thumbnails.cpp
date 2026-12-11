@@ -254,6 +254,21 @@ private slots:
         QVERIFY(ThumbnailGenerator::thumbnailFromScreenshotNode(node, QSize(240, 240)).isNull());
     }
 
+    void offlineWorkerStillPreviewsLocalFiles()
+    {
+        QTemporaryDir directory;
+        const QString video = directory.filePath(QStringLiteral("clip.mkv"));
+        QVERIFY(QFile::copy(sampleFile(), video));
+        ThumbnailGenerator thumbnails;
+        thumbnails.setOffline(true);
+        QSignalSpy frames(&thumbnails, &ThumbnailGenerator::thumbnailReady);
+        thumbnails.requestThumbnail(video, 0, 192);
+        QTRY_COMPARE_WITH_TIMEOUT(frames.count(), 1, 6000);
+        QVERIFY(frames.constFirst().at(3).toBool());
+        thumbnails.setOffline(false);
+        QVERIFY(!thumbnails.requestPoster(QStringLiteral("https://example.invalid/poster")));
+    }
+
     void postersNeverFetchRemoteMedia()
     {
         ThumbnailGenerator thumbnails;

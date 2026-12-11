@@ -24,6 +24,12 @@ Rectangle {
     property string draggedId: ""
     property string dropTargetId: ""
     property bool dropAfter: false
+    function playEntry(id, path) {
+        const window = root.Window.window
+        if (window && window.beforePlayback)
+            window.beforePlayback(() => Playlist.play(id), ["--no-enqueue", "--", path])
+        else Playlist.play(id)
+    }
     function showSearch() {
         actions.open = false
         searchShown = true
@@ -713,8 +719,8 @@ Rectangle {
             activeFocusOnTab: true
             readonly property bool playerControl: true
             readonly property bool playlistControl: true
-            Keys.onReturnPressed: Playlist.play(entryId)
-            Keys.onSpacePressed: Playlist.play(entryId)
+            Keys.onReturnPressed: root.playEntry(entryId, file)
+            Keys.onSpacePressed: root.playEntry(entryId, file)
             Keys.onPressed: event => {
                 const earlier = event.key === Qt.Key_Left || event.key === Qt.Key_Up
                 const later = event.key === Qt.Key_Right || event.key === Qt.Key_Down
@@ -752,7 +758,7 @@ Rectangle {
             Component.onDestruction: if (root.titleTipOwner === card) root.hideTitleTip()
             Accessible.role: Accessible.Button
             Accessible.name: (unavailable ? "Unavailable: " : isCurrent ? "Now playing: " : "Play: ") + label
-            Accessible.onPressAction: Playlist.play(entryId)
+            Accessible.onPressAction: root.playEntry(entryId, file)
             opacity: root.draggingCard && root.draggedId === entryId ? 0.5 : 1
             // Dock hover: a soft backdrop 4 px outside the card (ending at
             // x 288, 3 px clear of the scrollbar), no border.
@@ -960,7 +966,7 @@ Rectangle {
                     if (mouse.button === Qt.RightButton) {
                         actions.open = true
                         Qt.callLater(actions.focusFirst)
-                    } else Playlist.play(card.entryId)
+                    } else root.playEntry(card.entryId, card.file)
                     root.interaction()
                 }
                 onPositionChanged: mouse => {

@@ -235,6 +235,7 @@ Window {
     readonly property int stateIdle: 0
     readonly property int stateLoading: 1
     readonly property int statePlaying: 3
+    readonly property int stateError: 6
     readonly property bool theaterLayout: theaterMode && !isFullscreen
     property real theaterBaseX: 0
     property real theaterBaseY: 0
@@ -245,7 +246,7 @@ Window {
     // produces a visible one-frame vertical bounce on a theater toggle.
     property bool theaterTransitioning: false
     // titleBar + the 72 px theater control band (OnScreenController.band).
-    readonly property real theaterChromeH: 40 + 72
+    readonly property real theaterChromeH: nativeTitleBar ? 72 : 40 + 72
     // The right-edge strip can summon the playlist. Its shared playback
     // idle clock handles dismissal. lastDrawerCloseMs lets
     // the summon strip tell a genuine hover apart from the hover flip a
@@ -281,7 +282,7 @@ Window {
     Connections {
         target: Player
         function onStateChanged() {
-            if (Player.state === root.statePlaying)
+            if (!root.nativeTitleBar && Player.state === root.statePlaying)
                 topBarTimer.restart()
         }
     }
@@ -560,8 +561,10 @@ Window {
             root.miniCorner = ""
     }
 
-    readonly property var baseFlags: Qt.Window | Qt.FramelessWindowHint | Qt.WindowMinMaxButtonsHint
-    readonly property bool isFullscreen: savedGeo !== null
+    readonly property bool nativeTitleBar: Qt.platform.os === "osx"
+    readonly property var baseFlags: nativeTitleBar ? Qt.Window
+        : Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.FramelessWindowHint
+    readonly property bool isFullscreen: nativeTitleBar ? visibility === Window.FullScreen : savedGeo !== null
     property var savedGeo: null
     // When fullscreen last ended; the caption ignores a double-click that
     // straddles the exit (TitleBar.qml).
@@ -575,6 +578,13 @@ Window {
         const t0 = Date.now()
         if (!root.isFullscreen && root.miniPlayer)
             root.leaveMiniPlayer()
+        if (root.nativeTitleBar) {
+            if (!root.isFullscreen)
+                playlistDrawer.shown = false
+            root.visibility = root.isFullscreen ? Window.Windowed : Window.FullScreen
+            osd.showControlsNow()
+            return
+        }
         console.log("fullscreen: toggle requested, leaving =", root.isFullscreen)
         if (root.isFullscreen) {
             const restore = savedGeo
@@ -778,8 +788,10 @@ Window {
         // A folder plays its media files in natural order.
         const expanded = Player.expandMediaPaths([path])
         if (expanded.length !== 1 || expanded[0] !== path) {
-            if (expanded.length === 0)
-                root.showHud("No videos in that folder")
+            if (expanded.length === 0) {
+                WindowSession.setMediaOpen(Player.state !== root.stateIdle && Player.state !== root.stateError)
+                root.showHud(Player.offline ? "Choose media stored on this device." : "No videos in that folder")
+            }
             else
                 Player.playlistAppendAndPlay(expanded, 0)
             return
@@ -819,16 +831,10 @@ Window {
     function openStartupFile() {
         if (root.startupFileOpened)
             return
-        if (typeof startupFile === "undefined" || startupFile === "")
+        if (typeof startupRequest === "undefined" || !startupRequest.files.length)
             return
         root.startupFileOpened = true
-        console.info("startup: opening CLI file " + startupFile)
-        // --no-enqueue opens the single file; the default runs F16 folder
-        // auto-enqueue exactly like the Open dialog.
-        if (typeof startupEnqueue !== "undefined" && !startupEnqueue)
-            Player.openFile(startupFile)
-        else
-            root.openWithFolderEnqueue(startupFile)
+        root.openExternalRequest(startupRequest)
     }
 
     // The Open dialog retains folder enqueue. Explicit drop targets below
@@ -840,22 +846,153 @@ Window {
     function openPaths(paths) {
         if (!paths || paths.length === 0)
             return
-        if (paths.length === 1)
-            root.openWithFolderEnqueue(paths[0])
-        else
-            Player.playlistAppendFiles(Player.expandMediaPaths(paths))
+        const selection = Array.from(paths)
+        root.beforePlayback(function() {
+            if (selection.length === 1)
+                root.openWithFolderEnqueue(selection[0])
+            else
+                Player.playlistAppendFiles(Player.expandMediaPaths(selection))
+        }, ["--"].concat(selection))
+    }
+
+    // Keep the original operation intact while the shortcut guide or an update notice
+    // owns this open. Playback never waits on an HTTP request.
+    property var heldPlayback: []
+    property string offerKind: ""
+    property string offerVersion: ""
+    property string offerPackage: ""
+    property bool waitingForInstaller: false
+    function beforePlayback(open, args) {
+        const request = {open: open, args: args || []}
+        if (root.waitingForInstaller) root.playWithoutInstalling()
+        if (root.offerKind !== "") root.finishOffer("later")
+        if (root.firstRunGuidePending) {
+            WindowSession.setMediaOpen(true)
+            root.heldPlayback.push(request)
+            return
+        }
+        const idle = Player.state === root.stateIdle || Player.state === root.stateError || Player.eofReached
+        if (idle && !selftestActive && ReleaseChecker.updateAvailable && !WindowSession.hasOtherMedia()) {
+            const offer = ReleaseChecker.considerOffer()
+            if (offer !== "") {
+                WindowSession.setMediaOpen(true)
+                root.heldPlayback.push(request)
+                root.offerVersion = ReleaseChecker.latestVersion
+                root.offerPackage = ReleaseChecker.packageKey
+                root.offerKind = offer
+                return
+            }
+        }
+        open()
+    }
+    function releaseHeldPlayback(recheck) {
+        const requests = root.heldPlayback
+        root.heldPlayback = []
+        for (const req of requests) {
+            if (recheck) root.beforePlayback(req.open, req.args)
+            else req.open()
+        }
+    }
+    function installFrameUpdate(args, expectedPackage) {
+        const pending = args.length || !Player.currentFile ? args : ["--resume", "--", Player.currentFile]
+        const problem = UpdateHandoff.install(pending, expectedPackage || ReleaseChecker.packageKey)
+        if (problem !== "") root.showHud(problem)
+        return problem === ""
+    }
+    function playWithoutInstalling() {
+        root.waitingForInstaller = false
+        ReleaseChecker.cancelInstall()
+        root.releaseHeldPlayback(false)
+    }
+    function finishOffer(action) {
+        if (root.offerKind === "") return
+        const args = root.heldPlayback.length ? root.heldPlayback[0].args : []
+        const sameVersion = root.offerVersion === ReleaseChecker.latestVersion
+                            && root.offerPackage === ReleaseChecker.packageKey
+        root.offerKind = ""
+        if (sameVersion) {
+            if (action === "install") {
+                root.waitingForInstaller = true
+                if (root.installFrameUpdate(args, root.offerPackage)) return
+                root.waitingForInstaller = false
+            }
+            else if (action === "download") ReleaseChecker.downloadNow(root.offerPackage)
+            else if (action === "silence") ReleaseChecker.silenceVersion()
+            else if (action === "later") ReleaseChecker.remindLater()
+        }
+        root.releaseHeldPlayback(false)
+    }
+
+    Loader {
+        anchors.fill: parent
+        z: 45
+        active: root.offerKind !== "" || root.waitingForInstaller
+        sourceComponent: Component {
+            UpdateNotice {
+                kind: root.waitingForInstaller ? "preparing" : root.offerKind
+                version: root.offerVersion
+                notifyOnly: ReleaseChecker.mode === "notify"
+                onChosen: action => {
+                    if (root.waitingForInstaller) root.playWithoutInstalling()
+                    else root.finishOffer(action)
+                }
+            }
+        }
+    }
+    Connections {
+        target: ReleaseChecker
+        function onStatusChanged() {
+            if (root.offerKind !== "" && root.offerPackage !== ReleaseChecker.packageKey) root.finishOffer("")
+        }
+        function onInstallFinished(launched, restarting) {
+            if (!root.waitingForInstaller || restarting) return
+            root.waitingForInstaller = false
+            if (!launched && ReleaseChecker.status) root.showHud(ReleaseChecker.status)
+            root.releaseHeldPlayback(false)
+        }
+        function onModeChanged() {
+            if (root.offerKind !== "") root.finishOffer("")
+        }
+    }
+    Binding {
+        target: Shortcuts
+        property: "textInputActive"
+        value: true
+        when: root.offerKind !== "" || root.waitingForInstaller || root.localPickerPurpose !== ""
     }
 
     // A later launch handed its files to this window (main.cpp
     // SingleInstance). Same policy as the command line: one file gets the
     // folder enqueue unless the sender passed --no-enqueue.
-    function openExternal(paths, enqueue) {
-        if (!paths || paths.length === 0)
+    property bool externalOpenReady: false
+    property var pendingExternalOpens: []
+    function openExternalRequest(request) {
+        if (!request.files || !request.files.length)
             return
-        if (paths.length === 1 && !enqueue)
-            Player.openFile(paths[0])
-        else
-            root.openPaths(paths)
+        if (!externalOpenReady) {
+            pendingExternalOpens.push(request)
+            return
+        }
+        root.beforePlayback(function() {
+            const targets = []
+            for (const path of request.files) {
+                const resolved = Player.resolveOpenTarget(path)
+                if (resolved) targets.push(resolved)
+            }
+            const files = Player.expandMediaPaths(targets)
+            if (!files.length) {
+                WindowSession.setMediaOpen(Player.state !== root.stateIdle && Player.state !== root.stateError)
+                if (Player.offline) root.showHud("Fully offline mode opens files on this device. Change it in Settings → General.")
+                return
+            }
+            WindowSession.preparePlayback(Player.playbackPath(files[0]), request)
+            if (files.length > 1 || targets.length !== 1 || files[0] !== targets[0])
+                Player.playlistAppendAndPlay(files, 0)
+            else if (request.enqueue === false)
+                Player.openFile(targets[0])
+            else
+                root.openWithFolderEnqueue(targets[0])
+        }, request.arguments)
     }
 
     // Windows uses the native COM picker (NativeWindowWin32) so
@@ -863,6 +1000,7 @@ Window {
     // Everywhere else (A29, plan §4.4) the deferred QML picker does the job;
     // it loads the module only on its first open.
     function openMediaDialog() {
+        if (Player.offline) return openLocalPicker("media")
         if (Qt.platform.os === "windows") {
             root.openPaths(Native.openMediaFilesDialog())
             return
@@ -873,6 +1011,10 @@ Window {
     function applyShaderPath(path) {
         if (path === "")
             return
+        if (!Player.allowsSource(path)) {
+            root.showHud("Fully offline mode requires a shader on this device.")
+            return
+        }
         const shaders = Settings.appliedShaders()
         if (shaders.indexOf(path) < 0)
             shaders.push(path)
@@ -881,6 +1023,7 @@ Window {
     }
 
     function openShaderDialog() {
+        if (Player.offline) return openLocalPicker("shader")
         if (Qt.platform.os === "windows")
             return root.applyShaderPath(Native.openShaderFileDialog())
         filePickers.openShader()
@@ -908,11 +1051,16 @@ Window {
     function loadSubtitlePath(path) {
         if (!path || path === "")
             return
+        if (!Player.allowsSource(path)) {
+            root.showHud("Choose subtitles stored on this device.")
+            return
+        }
         Player.loadSubtitleFile(path)
         root.showHud("Subtitles loaded: " + root.baseName(path))
     }
 
     function openSubtitleDialog() {
+        if (Player.offline) return openLocalPicker("subtitle")
         if (Qt.platform.os === "windows") {
             const path = Native.openSubtitleFileDialog()
             if (path && path !== "")
@@ -944,7 +1092,13 @@ Window {
                 // audio-only forever ("Video: no video"). item creation
                 // (onLoaded) is NOT enough — the context appears on the
                 // item's first render pass, one or more frames later.
-                onRenderContextReady: root.openStartupFile()
+                onRenderContextReady: {
+                    root.externalOpenReady = true
+                    root.openStartupFile()
+                    for (const request of root.pendingExternalOpens)
+                        root.openExternalRequest(request)
+                    root.pendingExternalOpens = []
+                }
             }
         }
     }
@@ -1172,7 +1326,7 @@ Window {
     }
 
     function summonTopBar() {
-        if (Date.now() - root.lastTopHideMs > 300) {
+        if (!root.nativeTitleBar && Date.now() - root.lastTopHideMs > 300) {
             root.topBarShown = true
             topBarTimer.restart()
         }
@@ -1190,6 +1344,7 @@ Window {
         // right corner — right under the window close button — was a dead
         // zone that revealed neither bar.
         height: 28
+        enabled: !root.nativeTitleBar
         // F34: the top edge summons ONLY the caption (its own clock); the
         // bottom edge summons ONLY the control bar.
         hoverEnabled: true
@@ -1293,7 +1448,8 @@ Window {
                     drop.accept(Qt.CopyAction)
                     return
                 }
-                if (choice === 1) Player.playlistAppendAndPlay(paths)
+                if (choice === 1) root.beforePlayback(() => Player.playlistAppendAndPlay(paths),
+                                                     ["--no-enqueue", "--"].concat(Array.from(paths)))
                 else Player.playlistAppendFiles(paths, false)
                 root.showHud(choice === 1 ? "Added to playlist. Playing now."
                     : "Added " + paths.length + (paths.length === 1 ? " file" : " files") + " to playlist")
@@ -1440,14 +1596,15 @@ Window {
 
     DeferredTitleBar {
         id: titleBar
-        active: root.startupChromeReady
+        active: !root.nativeTitleBar && root.startupChromeReady
+        height: root.nativeTitleBar ? 0 : (Qt.platform.os === "windows" ? 32 : 40)
         z: 10
         anchors.top: parent.top
         anchors.left: parent.left
         anchors.right: parent.right
         // F34: the caption has its own hover-peek clock (topBarShown),
         // independent of the OSD's. Theater pins it visible.
-        readonly property bool wanted: root.theaterLayout || root.topBarShown
+        readonly property bool wanted: !root.nativeTitleBar && (root.theaterLayout || root.topBarShown)
         // visible outlives `wanted` until the fade below has actually run:
         // binding it straight to `wanted` flipped the item off in the same
         // instant opacity went to 0, so the fade never rendered and
@@ -1492,7 +1649,8 @@ Window {
         // runs the full height beside them.
         anchors.right: root.theaterDocked ? playlistDrawer.left : parent.right
         anchors.bottom: parent.bottom
-        height: root.theaterLayout ? 72 : 96
+        // Theater keeps its fixed 72 px band; the stacked time floats above it.
+        height: root.theaterLayout ? 72 : 96 + (osd.timeStacked ? 16 : 0)
         onFullscreenRequested: root.requestFullscreenToggle()
         onPlaylistRequested: root.togglePlaylist()
         onOpenSubtitleRequested: root.openSubtitleDialog()
@@ -1597,24 +1755,29 @@ Window {
         id: shortcutGuide
         z: 15
         onDismissed: {
-            root.firstRunGuidePending = false
-            firstRunGuideTimer.stop()
-            Settings.setValue("interface/shortcutGuideSeen", true)
+            if (root.firstRunGuidePending) root.completeWelcome()
             Player.setInteractionPause(false)
         }
     }
-    onStartupChromeReadyChanged: {
-        if (startupChromeReady && root.firstRunGuidePending)
-            firstRunGuideTimer.start()
+    function completeWelcome() {
+        root.firstRunGuidePending = false
+        Settings.setValue("interface/shortcutGuideSeen", true)
+        Player.setInteractionPause(false)
+        root.releaseHeldPlayback(true)
     }
     // Let the first frame and controls settle before the guide appears.
     Timer {
         id: firstRunGuideTimer
         interval: 600
+        repeat: true
+        running: root.startupChromeReady && root.firstRunGuidePending
         onTriggered: {
-            if (!root.firstRunGuidePending) return
-            if (settingsDialog.active) restart()
-            else shortcutGuide.openGuide()
+            if (Settings.flag("interface/shortcutGuideSeen", false)) {
+                root.completeWelcome()
+                if (shortcutGuide.active) shortcutGuide.closeGuide()
+            } else if (!shortcutGuide.active && !settingsDialog.active && WindowSession.isPrimaryWindow()) {
+                shortcutGuide.openGuide()
+            }
         }
     }
 
@@ -1652,10 +1815,52 @@ Window {
         onOpenShaderRequested: root.openShaderDialog()
     }
 
+    property string localPickerPurpose: ""
+    property string lastLocalDirectory: ""
+    function openLocalPicker(purpose) {
+        root.localPickerPurpose = purpose
+    }
+    function openScreenshotDirectoryPicker() {
+        if (Player.offline) return openLocalPicker("folder")
+        if (Qt.platform.os === "windows") {
+            const path = Native.openFolderDialog()
+            if (path) Settings.setValue("general/screenshotDirectory", path)
+        } else filePickers.openFolder()
+    }
+    Loader {
+        anchors.fill: parent
+        active: root.localPickerPurpose !== ""
+        z: 46
+        sourceComponent: Component {
+            LocalPickerDialog {
+                purpose: root.localPickerPurpose
+                startDirectory: root.lastLocalDirectory
+                onDismissed: root.localPickerPurpose = ""
+                onPicked: paths => {
+                    const mode = purpose
+                    root.lastLocalDirectory = directory
+                    root.localPickerPurpose = ""
+                    if (mode === "folder") Settings.setValue("general/screenshotDirectory", paths[0])
+                    else if (mode === "shader") root.applyShaderPath(paths[0])
+                    else if (mode === "subtitle") root.loadSubtitlePath(paths[0])
+                    else root.openPaths(paths)
+                }
+            }
+        }
+    }
     // A29 (plan §4.4): the non-Windows file pickers. Not a visual child;
     // no z needed. Windows never activates the Loader.
     DeferredFileDialog {
         id: filePickers
+        Connections {
+            target: Player
+            function onOfflineChanged() {
+                if (Player.offline) {
+                    filePickers.active = false
+                    filePickers.activeFolder = false
+                }
+            }
+        }
         onAccepted: function(files) {
             // Raw URLs, converted here like a DropArea drop.
             var paths = []
@@ -1664,7 +1869,9 @@ Window {
                 if (p !== "")
                     paths.push(p)
             }
-            if (paths.length === 1 && filePickers.mode === "shader")
+            if (paths.length === 1 && filePickers.mode === "folder")
+                Settings.setValue("general/screenshotDirectory", paths[0])
+            else if (paths.length === 1 && filePickers.mode === "shader")
                 root.applyShaderPath(paths[0])
             else if (paths.length === 1 && filePickers.mode === "subtitle")
                 root.loadSubtitlePath(paths[0])
@@ -1839,6 +2046,7 @@ Window {
                 }
                 FlatButton {
                     objectName: "aboutRepositoryButton"
+                    enabled: !Player.offline
                     width: parent.width - 46; height: 38
                     label: "View Frame on GitHub"
                     onActiveFocusChanged: if (activeFocus) aboutScroll.reveal(this)
@@ -1851,6 +2059,7 @@ Window {
                     width: parent.width; height: 34; spacing: 8
                     FlatButton {
                         objectName: "aboutUpdateButton"
+                        enabled: !Player.offline && !ReleaseChecker.checking && !ReleaseChecker.downloading && !ReleaseChecker.installing
                         width: Math.max(implicitWidth, (parent.width - 8) / 2)
                         label: "Check for updates"
                         primary: true
@@ -1859,6 +2068,7 @@ Window {
                     }
                     FlatButton {
                         objectName: "aboutReleasesButton"
+                        enabled: !Player.offline
                         width: (parent.width - 8) / 2
                         label: "Open releases"
                         onActiveFocusChanged: if (activeFocus) aboutScroll.reveal(this)
@@ -1962,7 +2172,11 @@ Window {
         anchors.right: videoLoader.right
         anchors.top: videoLoader.top
         anchors.topMargin: root.theaterLayout ? 20 : titleBar.height + 16
-        onRevealRequested: path => Native.revealInFileManager(path)
+        onRevealRequested: path => {
+            const target = Player.playbackPath(path)
+            if (target) Native.revealInFileManager(target)
+            else root.showHud("Fully offline mode requires a file on this device.")
+        }
     }
 
     // These otherwise happen invisibly while the OSD is hidden.
@@ -2242,7 +2456,8 @@ Window {
                 // a URL has no siblings, so it falls through to openFile.
                 const target = Player.resolveOpenTarget(Native.clipboardText())
                 if (target === "") {
-                    root.showHud("Clipboard has no media link or file")
+                    root.showHud(Player.offline ? "Fully offline mode opens files on this device."
+                                                : "Clipboard has no media link or file")
                 } else {
                     root.openPaths([target])
                     root.showHud(target.indexOf("://") > 0 ? "Opening stream…"
@@ -2250,6 +2465,10 @@ Window {
                 }
             } else if (name === "app-open-url") {
                 if (playbackInfo.active) playbackInfo.closeDialog()
+                if (Player.offline) {
+                    root.openLocalPicker("media")
+                    return
+                }
                 openUrlDialog.openDialog()
             } else if (name === "app-screenshot-clipboard") {
                 // F9: mpv has no clipboard screenshot command, so this is the
@@ -2270,7 +2489,7 @@ Window {
             } else if (name === "app-open-recent") {
                 // F33: recent-files entries share the folder auto-enqueue.
                 if (args.length > 0 && args[0] !== "") {
-                    root.openWithFolderEnqueue(args[0])
+                    root.openPaths([args[0]])
                     Settings.addRecent(args[0])
                 }
             } else if (name === "app-settings") {
@@ -2285,6 +2504,10 @@ Window {
             } else if (name === "app-playback-menu") {
                 osd.openMenu("settings")
             } else if (name === "app-check-updates") {
+                if (Player.offline) {
+                    root.showHud("Fully offline mode is on. Change it in Settings → General to check for updates.")
+                    return
+                }
                 aboutBox.visible = true
                 ReleaseChecker.check()
             } else if (name === "app-about") {

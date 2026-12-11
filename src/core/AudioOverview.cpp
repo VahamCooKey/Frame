@@ -1,7 +1,8 @@
 #include "core/AudioOverview.h"
+#include "core/OfflineMedia.h"
 #include "core/ThumbnailGenerator.h"
 
-#include <QCoreApplication>
+#include <QTemporaryFile>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -86,10 +87,19 @@ void AudioOverview::clear()
     emit peaksChanged();
 }
 
+void AudioOverview::setOffline(bool offline)
+{
+    if (m_offline == offline) return;
+    const QString previous = m_path;
+    clear(); // joins the old worker before m_offline changes
+    m_offline = offline;
+    if (!previous.isEmpty()) load(previous);
+}
+
 void AudioOverview::load(const QString &path)
 {
     if (path == m_path) return;
-    const QString local = localPath(path);
+    const QString local = m_offline ? OfflineMedia::localPath(path) : localPath(path);
     if (local.isEmpty() || !QFileInfo(local).isFile()) { clear(); return; }
     clear();
     m_path = path;
@@ -134,7 +144,7 @@ AudioOverview::Tags AudioOverview::readTagsAndCover(quint64 generation, const QS
     setOptions(mpv, {{"vo", "null"}, {"ao", "null"}, {"pause", "yes"}, {"keep-open", "always"},
                      {"idle", "yes"}, {"hwdec", "no"}, {"vd-lavc-threads", "1"}});
     const auto stop = [&] { return cancelled(generation); };
-    if (mpv_initialize(mpv) >= 0) {
+    if ((!m_offline || OfflineMedia::restrictDecoder(mpv, false)) && mpv_initialize(mpv) >= 0) {
         const QByteArray file = QDir::fromNativeSeparators(path).toUtf8();
         const char *args[] = {"loadfile", file.constData(), nullptr};
         if (mpv_command(mpv, args) >= 0 && waitFor(mpv, MPV_EVENT_FILE_LOADED, 8000, stop)) {
@@ -165,8 +175,12 @@ QVariantList AudioOverview::decodePeaks(quint64 generation, const QString &path,
     // Mono s16 at a rate that keeps the scratch file near 4 MB; a waveform
     // of a few hundred bars does not need more.
     const int rate = duration > 0 ? qBound(1000, int(2000000 / duration), 8000) : 4000;
-    const QString scratch = QDir::temp().filePath(
-        QStringLiteral("frame-waveform-%1-%2.pcm").arg(QCoreApplication::applicationPid()).arg(generation));
+    const QString temp = m_offline ? OfflineMedia::localPath(QDir::tempPath()) : QDir::tempPath();
+    if (temp.isEmpty()) return {};
+    QTemporaryFile scratchFile(QDir(temp).filePath(QStringLiteral("frame-waveform-XXXXXX.pcm")));
+    if (!scratchFile.open()) return {};
+    const QString scratch = scratchFile.fileName();
+    scratchFile.close();
     QVariantList peaks;
     mpv_handle *mpv = mpv_create();
     if (!mpv) return peaks;
@@ -181,7 +195,7 @@ QVariantList AudioOverview::decodePeaks(quint64 generation, const QString &path,
     mpv_set_option_string(mpv, "audio-samplerate", rateText.constData());
     const auto stop = [&] { return cancelled(generation); };
     bool finished = false;
-    if (mpv_initialize(mpv) >= 0) {
+    if ((!m_offline || OfflineMedia::restrictDecoder(mpv, false)) && mpv_initialize(mpv) >= 0) {
         const QByteArray file = QDir::fromNativeSeparators(path).toUtf8();
         const char *args[] = {"loadfile", file.constData(), nullptr};
         if (mpv_command(mpv, args) >= 0) {
@@ -206,7 +220,6 @@ QVariantList AudioOverview::decodePeaks(quint64 generation, const QString &path,
                                  data.size() / qsizetype(sizeof(qint16)), PeakCount);
         pcm.close();
     }
-    QFile::remove(scratch);
     return peaks;
 }
 

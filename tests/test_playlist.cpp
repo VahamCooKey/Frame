@@ -5,6 +5,10 @@
 #include <QFileInfo>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QScopeGuard>
+#include "core/OfflineMedia.h"
 
 #include "core/PlayerController.h"
 #include "input/ShortcutManager.h"
@@ -45,6 +49,11 @@ class TestPlaylist : public QObject {
 
 private slots:
     void appendRemoveClear();
+    void fullyOfflinePlayback();
+    void offlinePathClassification();
+#ifdef Q_OS_LINUX
+    void offlineAudioDoesNotContactNetworkPulseServer();
+#endif
     void siblingMediaFiles();
     void expandMediaPaths();
     void relativeSeekIsAccurate();
@@ -682,6 +691,203 @@ void TestPlaylist::cycledSubtitlesBackToOff()
     QCOMPARE(selectedTrackId(player, "sub"), -1);
     player.prepareForShutdown();
 }
+
+void TestPlaylist::offlinePathClassification()
+{
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    const QString file = local.filePath(QStringLiteral("movie #2.mkv"));
+    QVERIFY(!OfflineMedia::localPath(file).isEmpty());
+    QCOMPARE(OfflineMedia::localPath(QUrl::fromLocalFile(file).toString(QUrl::FullyEncoded)),
+             OfflineMedia::localPath(file));
+    for (const auto &remote : QStringList{
+             "https://example.invalid/movie.mp4", "file://server/share/movie.mkv",
+             "//server/share/movie.mkv", "\\\\server\\share\\movie.mkv", "smb://server/share/movie.mkv",
+             "file:////server/share/movie.mkv", "edl://entry", "memory://hello"}) {
+        QVERIFY2(OfflineMedia::localPath(remote).isEmpty(), qPrintable(remote));
+    }
+#ifdef Q_OS_UNIX
+    const QString link = local.filePath(QStringLiteral("link"));
+    QVERIFY(QFile::link(QStringLiteral("//unavailable/share"), link));
+    QVERIFY(OfflineMedia::localPath(link + QStringLiteral("/movie.mkv")).isEmpty());
+
+    const QDir root(local.path());
+    QVERIFY(root.mkpath(QStringLiteral("selected/nested")));
+    QVERIFY(root.mkpath(QStringLiteral("other")));
+    QVERIFY(QFile::link(root.filePath(QStringLiteral("selected/nested")), root.filePath(QStringLiteral("other/alias"))));
+    const QString correct = root.filePath(QStringLiteral("selected/movie.mkv"));
+    for (const auto &fixture : {correct, root.filePath(QStringLiteral("other/movie.mkv"))}) {
+        QFile file(fixture);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+    }
+    const QString alias = root.filePath(QStringLiteral("other/alias/../movie.mkv"));
+    const QString folderAlias = root.filePath(QStringLiteral("other/alias/.."));
+    PlayerController player(nullptr, true);
+    const QString approved = OfflineMedia::localPath(correct);
+    QVERIFY(!approved.isEmpty());
+    QCOMPARE(player.resolveOpenTarget(alias), approved);
+    QCOMPARE(player.resolveOpenTarget(QUrl::fromLocalFile(alias).toString()), approved);
+    QCOMPARE(player.expandMediaPaths({alias}), QStringList{approved});
+    QCOMPARE(player.expandMediaPaths({folderAlias}), QStringList{approved});
+    QCOMPARE(player.siblingMediaFiles(alias), QStringList{approved});
+#endif
+}
+
+void TestPlaylist::fullyOfflinePlayback()
+{
+    const QByteArray previous = qgetenv("FRAME_MPV_OPTS");
+    qputenv("FRAME_MPV_OPTS", "vo=null;ao=null");
+    const auto cleanup = qScopeGuard([&] {
+        if (previous.isNull()) qunsetenv("FRAME_MPV_OPTS");
+        else qputenv("FRAME_MPV_OPTS", previous);
+    });
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString movie = dir.filePath(QStringLiteral("movie.mkv"));
+    QVERIFY(QFile::copy(findAsset(QStringLiteral("assets/test/sample.mkv")), movie));
+    const QString sub = dir.filePath(QStringLiteral("movie.srt"));
+    QFile subtitles(sub);
+    QVERIFY(subtitles.open(QIODevice::WriteOnly));
+    subtitles.write("1\n00:00:00,000 --> 00:00:02,000\nLocal subtitle.\n");
+    subtitles.close();
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    const QString stream = QStringLiteral("http://127.0.0.1:%1/video").arg(server.serverPort());
+    QSignalSpy connections(&server, &QTcpServer::newConnection);
+    PlayerController player(nullptr, true);
+    player.openFile(stream);
+    player.playlistAppendFiles({stream}, true);
+    QCOMPARE(player.command({"sub-add", stream}), quint64(0));
+    QCOMPARE(player.command({"set", "access-references", "yes"}), quint64(0));
+    QCOMPARE(player.resolveOpenTarget(stream), QString());
+    QCOMPARE(player.expandMediaPaths({stream, movie}), QStringList{movie});
+
+    player.openFile(movie);
+    QTRY_VERIFY_WITH_TIMEOUT(player.duration() > 0, 6000);
+    QTRY_VERIFY_WITH_TIMEOUT(!player.mpvProperty("track-list").toList().isEmpty(), 3000);
+    bool localSubtitle = false;
+    for (const auto &track : player.mpvProperty("track-list").toList()) {
+        const auto value = track.toMap();
+        if (OfflineMedia::localPath(value.value("external-filename").toString()) == OfflineMedia::localPath(sub))
+            localSubtitle = true;
+    }
+    QVERIFY(localSubtitle);
+
+    // A local playlist itself is a local file. Its resources are still
+    // subject to the decoder's offline policy, regardless of its filename.
+    const QString playlist = dir.filePath(QStringLiteral("nested.m3u8"));
+    QFile mediaPlaylist(playlist);
+    QVERIFY(mediaPlaylist.open(QIODevice::WriteOnly));
+    mediaPlaylist.write("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\n" + stream.toUtf8()
+                        + "\n#EXT-X-ENDLIST\n");
+    mediaPlaylist.close();
+    player.openFile(playlist);
+    QTRY_VERIFY_WITH_TIMEOUT(!player.playbackError().isEmpty(), 6000);
+    QCOMPARE(connections.count(), 0);
+
+    // Switching back to an online mode restores normal streaming on the
+    // same player. Re-entering offline cancels the open connection.
+    player.setOffline(false);
+    player.openFile(stream);
+    QTRY_VERIFY_WITH_TIMEOUT(connections.count() > 0, 6000);
+    QTcpSocket *socket = server.nextPendingConnection();
+    QVERIFY(socket);
+    player.setOffline(true);
+    QTRY_COMPARE_WITH_TIMEOUT(socket->state(), QAbstractSocket::UnconnectedState, 6000);
+    player.openFile(movie);
+    QTRY_VERIFY_WITH_TIMEOUT(player.duration() > 0, 6000);
+    player.setOffline(false);
+    player.openFile(movie);
+    QTRY_COMPARE_WITH_TIMEOUT(player.mpvProperty("access-references").toBool(), true, 6000);
+    QTRY_VERIFY_WITH_TIMEOUT(player.duration() > 0, 6000);
+    player.setPaused(true);
+    QTRY_VERIFY(player.isPaused());
+    player.seek(1.5);
+    QTRY_VERIFY(qAbs(player.position() - 1.5) < 0.2);
+    player.setOffline(true);
+    QTRY_COMPARE_WITH_TIMEOUT(player.mpvProperty("access-references").toBool(), false, 6000);
+    QTRY_VERIFY_WITH_TIMEOUT(player.duration() > 0 && player.isPaused()
+                             && qAbs(player.position() - 1.5) < 0.25, 6000);
+    player.prepareForShutdown();
+}
+
+#ifdef Q_OS_LINUX
+void TestPlaylist::offlineAudioDoesNotContactNetworkPulseServer()
+{
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    QSignalSpy connections(&server, &QTcpServer::newConnection);
+    connect(&server, &QTcpServer::newConnection, &server, [&] {
+        while (auto *client = server.nextPendingConnection()) {
+            client->abort();
+            client->deleteLater();
+        }
+    });
+    const QByteArray previousOptions = qgetenv("FRAME_MPV_OPTS");
+    const QByteArray previousPulseServer = qgetenv("PULSE_SERVER");
+    const auto cleanup = qScopeGuard([&] {
+        if (previousOptions.isNull()) qunsetenv("FRAME_MPV_OPTS");
+        else qputenv("FRAME_MPV_OPTS", previousOptions);
+        if (previousPulseServer.isNull()) qunsetenv("PULSE_SERVER");
+        else qputenv("PULSE_SERVER", previousPulseServer);
+    });
+    qputenv("FRAME_MPV_OPTS", "vo=null;pause=yes;hwdec=no");
+    qputenv("PULSE_SERVER", "tcp:127.0.0.1:" + QByteArray::number(server.serverPort()));
+    QTemporaryDir profile;
+    QVERIFY(profile.isValid());
+    const QString wave = profile.filePath(QStringLiteral("tone.wav"));
+    const QString movie = profile.filePath(QStringLiteral("movie.mkv"));
+    QVERIFY(QFile::copy(findAsset(QStringLiteral("assets/test/tone.wav")), wave));
+    QVERIFY(QFile::copy(findAsset(QStringLiteral("assets/test/sample.mkv")), movie));
+
+    PlayerController player(nullptr, true);
+    player.openFile(wave);
+    QTRY_VERIFY_WITH_TIMEOUT(player.duration() > 0, 6000);
+    player.refreshAudioDevices();
+    QTRY_VERIFY_WITH_TIMEOUT(!player.mpvProperty("current-ao").toString().isEmpty(), 6000);
+    QCOMPARE(connections.count(), 0);
+    player.command({"set", "audio-device", "alsa/configured-network-sink"});
+    QVERIFY(player.mpvProperty("audio-device").toString() != QStringLiteral("alsa/configured-network-sink"));
+
+    player.stop();
+    QTRY_COMPARE(player.state(), PlayerController::State::Idle);
+    player.setOffline(false);
+    QVERIFY(mpv_set_property_string(player.handle(), "ao", "null") >= 0);
+    player.openFile(movie);
+    QTRY_COMPARE(player.currentFile(), movie);
+    QCOMPARE(selectedTrackId(player, "audio"), 1);
+    QTRY_COMPARE(player.mpvProperty("current-ao").toString(), QStringLiteral("null"));
+    player.command({"set", "audio-device", "pulse"});
+    const qsizetype beforeFailure = connections.count();
+    player.command({"set", "ao", "pulse"});
+    QTRY_VERIFY_WITH_TIMEOUT(connections.count() > beforeFailure, 6000);
+    QTRY_COMPARE(selectedTrackId(player, "audio"), -1);
+    QCOMPARE(player.currentFile(), movie);
+
+    player.setOffline(true);
+    const qsizetype attempted = connections.count();
+    QTRY_COMPARE(selectedTrackId(player, "audio"), 1);
+    player.openFile(wave);
+    QTRY_COMPARE(player.currentFile(), wave);
+    QTRY_COMPARE(selectedTrackId(player, "audio"), 1);
+    QTRY_VERIFY(!player.mpvProperty("current-ao").toString().isEmpty());
+    QTest::qWait(300);
+    QCOMPARE(connections.count(), attempted);
+
+    player.openFile(movie);
+    QTRY_COMPARE(player.currentFile(), movie);
+    player.command({"cycle", "audio"});
+    QTRY_COMPARE(selectedTrackId(player, "audio"), -1);
+    player.setOffline(false);
+    QSignalSpy reopened(&player, &PlayerController::fileLoaded);
+    player.setOffline(true);
+    QTRY_COMPARE(reopened.count(), 1);
+    QCOMPARE(reopened.first().first().toString(), movie);
+    QCOMPARE(selectedTrackId(player, "audio"), -1);
+    QCOMPARE(connections.count(), attempted);
+    player.prepareForShutdown();
+}
+#endif
 
 QTEST_MAIN(TestPlaylist)
 #include "test_playlist.moc"

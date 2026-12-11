@@ -11,19 +11,32 @@
 #include <QIcon>
 #include <QQuickImageProvider>
 #include <QQuickWindow>
+#include <QSurfaceFormat>
+#ifdef Q_OS_MACOS
+#include <QFileOpenEvent>
+#include <QProcess>
+#endif
+#include <utility>
+#ifdef Q_OS_WIN
+#include "platform/ExplorerOpenWin.h"
+#endif
 #include "core/FileLogger.h"
 #include <QScopeGuard>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QVariantMap>
+#include <clocale>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <algorithm>
 
 #include "core/MpvRenderItem.h"
 #include "core/PlayerController.h"
 #include "core/ReleaseChecker.h"
+#include "core/UpdateHandoff.h"
+#include "core/LocalFilePicker.h"
 #include "core/SingleInstance.h"
 #include "core/FontWarmup.h"
 #include "core/GuiStallMonitor.h"
@@ -71,22 +84,41 @@ private:
     QImage m_current;
 };
 
+#ifdef Q_OS_MACOS
+// Finder sends Apple events to both new and running windows. Keep startup
+// events until QML is ready and deliver a multi-selection in one batch.
+class FinderOpenEvents final : public QObject {
+public:
+    FinderOpenEvents() { timer.setSingleShot(true); }
+
+    const QStringList &pendingFiles() const { return files; }
+    QStringList takeFiles() { return std::exchange(files, {}); }
+    QTimer timer;
+
+protected:
+    bool eventFilter(QObject *, QEvent *event) override
+    {
+        if (event->type() != QEvent::FileOpen)
+            return false;
+        const QString path = static_cast<QFileOpenEvent *>(event)->file();
+        if (path.isEmpty())
+            return false;
+        files.append(path);
+        timer.start(0);
+        return true;
+    }
+
+private:
+    QStringList files;
+};
+#endif
+
 // F41: "90", "90.5", "1:30", "01:30:00.250" -> seconds; -1 on garbage.
 // A19: the parser moved to PlayerController so the F6b go-to-time dialog and
 // this flag can never diverge on what a time looks like.
 double parseTimeSpec(const QString &spec)
 {
     return PlayerController::parseTimeSpec(spec);
-}
-
-// Case-insensitive, separator-insensitive file path comparison (mpv echoes
-// the path it was given, so compare against the canonical absolute form).
-bool sameFilePath(const QString &a, const QString &b)
-{
-    if (a.isEmpty() || b.isEmpty())
-        return false;
-    return QFileInfo(a).absoluteFilePath().compare(
-               QFileInfo(b).absoluteFilePath(), Qt::CaseInsensitive) == 0;
 }
 
 // Frame rename: on first launch under the new identity, silently pull the
@@ -159,7 +191,26 @@ void migrateSettingsFromGDPlayer()
 
 int main(int argc, char *argv[])
 {
+    // Installer preference writes must work without a display, decoder,
+    // window session or network client.
+    if (argc > 1 && QLatin1StringView(argv[1]) == QLatin1StringView("--installer-updates")) {
+        QCoreApplication installer(argc, argv);
+        const auto args = installer.arguments();
+        if (args.size() != 4 || !FrameUpdate::validPreferences(args[2], args[3])) return 2;
+        if (args[2] == "keep" && args[3] == "keep") return 0;
+        installer.setOrganizationName(QStringLiteral("Frame"));
+        installer.setApplicationName(QStringLiteral("Frame"));
+        migrateSettingsFromGDPlayer();
+        QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Frame", "Frame");
+        return FrameUpdate::writePreferences(prefs.fileName(), args[2], args[3]) ? 0 : 2;
+    }
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
+#ifdef Q_OS_MACOS
+    QSurfaceFormat format = QSurfaceFormat::defaultFormat();
+    format.setVersion(4, 1);
+    format.setProfile(QSurfaceFormat::CoreProfile);
+    QSurfaceFormat::setDefaultFormat(format);
+#endif
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
 
     // BUG-3 / F44 residual. Qt's DEFAULT Windows font database is the
@@ -211,6 +262,12 @@ int main(int argc, char *argv[])
     // Outlive all application/Qt objects, then drain before static teardown.
     const auto loggingLifetime = qScopeGuard([] { FileLogger::shutdownInstalled(); });
     PerformanceApplication app(argc, argv);
+    // Qt adopts the system locale during startup. libmpv requires C numeric parsing.
+    std::setlocale(LC_NUMERIC, "C");
+#ifdef Q_OS_MACOS
+    FinderOpenEvents finder;
+    app.installEventFilter(&finder);
+#endif
     QGuiApplication::setOrganizationName(QStringLiteral("Frame"));
     QGuiApplication::setApplicationName(QStringLiteral("Frame"));
     QGuiApplication::setApplicationVersion(QStringLiteral(FRAME_VERSION));
@@ -270,28 +327,65 @@ int main(int argc, char *argv[])
     QCommandLineOption newWindowOption(QStringLiteral("new-window"),
                                        QStringLiteral("Open a separate window even when Frame is already running."));
     parser.addOption(newWindowOption);
-    parser.process(app);
+    QStringList launchArguments = app.arguments();
+#ifdef Q_OS_WIN
+    if (launchArguments.size() == 2 &&
+        (launchArguments[1].compare(QStringLiteral("-Embedding"), Qt::CaseInsensitive) == 0 ||
+         launchArguments[1].compare(QStringLiteral("/Embedding"), Qt::CaseInsensitive) == 0)) {
+        const auto files = explorerOpenSelection();
+        if (files.empty()) return 2;
+        launchArguments[1] = QStringLiteral("--");
+        for (const auto &path : files) launchArguments.append(QString::fromStdWString(path));
+    }
+#elif defined(Q_OS_MACOS)
+    // Finder sends the initial selection as Apple events. Give those files
+    // the same precedence as explicit CLI/Explorer files after an update.
+    QCoreApplication::processEvents();
+    const auto finderSelection = finder.takeFiles();
+    if (!finderSelection.isEmpty()) {
+        if (!launchArguments.contains(QStringLiteral("--"))) launchArguments.append(QStringLiteral("--"));
+        for (const auto &file : finderSelection)
+            if (!launchArguments.contains(file)) launchArguments.append(file);
+    }
+#endif
+    parser.process(UpdateHandoff::recover(launchArguments));
 
     SettingsStore settings;
     std::unique_ptr<INativeWindow> native = createNativeWindow();
 
-    // One window per user: hand the files to the running Frame and exit.
-    // Self-tests and the UI probe always stand alone, so they never reach a
-    // real session.
     SingleInstance instance;
-    const bool standalone = parser.isSet(newWindowOption) || selftestRun
-                            || QStandardPaths::isTestModeEnabled()
-                            || !settings.value(QStringLiteral("general/singleInstance"), true).toBool();
-    if (!standalone) {
-        native->allowForegroundHandoff();
-        if (SingleInstance::forwardToRunning(parser.positionalArguments(),
-                                             !parser.isSet(noEnqueueOption))) {
-            qInfo("startup: handed %lld file(s) to the running instance",
-                  static_cast<long long>(parser.positionalArguments().size()));
-            return 0;
-        }
-        instance.listen();
+    QList<QVariantMap> earlyExternalOpens;
+    std::function<void(const QVariantMap &)> deliverExternal;
+    QObject::connect(&instance, &SingleInstance::openRequested, &app,
+                     [&](const QStringList &files, bool enqueue, QVariantMap request) {
+                         request.insert(QStringLiteral("files"), files);
+                         request.insert(QStringLiteral("enqueue"), enqueue);
+                         if (deliverExternal) deliverExternal(request);
+                         else earlyExternalOpens.append(request);
+                     });
+    const QStringList handoffFiles = SingleInstance::absoluteInputs(parser.positionalArguments());
+    QVariantMap startupRequest{{QStringLiteral("files"), handoffFiles},
+                               {QStringLiteral("enqueue"), !parser.isSet(noEnqueueOption)},
+                               {QStringLiteral("newWindow"), parser.isSet(newWindowOption)},
+                               {QStringLiteral("resume"), parser.isSet(resumeOption)},
+                               {QStringLiteral("paused"), parser.isSet(pausedOption)}};
+    if (parser.isSet(startOption)) {
+        const double start = parseTimeSpec(parser.value(startOption));
+        if (start >= 0.0) startupRequest.insert(QStringLiteral("start"), start);
+        else qWarning("startup: ignoring invalid --start");
+    } else if (parser.isSet(startFrameOption)) {
+        bool valid = false;
+        const auto frame = parser.value(startFrameOption).toLongLong(&valid);
+        if (valid && frame >= 0) startupRequest.insert(QStringLiteral("startFrame"), QString::number(frame));
+        else qWarning("startup: ignoring invalid --start-frame");
     }
+    if (!selftestRun && !QStandardPaths::isTestModeEnabled()) {
+        native->allowForegroundHandoff();
+        if (instance.routeOrJoin(startupRequest, settings.flag(QStringLiteral("general/singleInstance")),
+                                 parser.isSet(newWindowOption)))
+            return 0;
+    }
+    startupRequest.insert(QStringLiteral("arguments"), SingleInstance::launchArguments(startupRequest));
     const QString selftestFile = parser.value(selftestOption);
     const bool requireHwdec = parser.isSet(requireHwdecOption);
     // Help/argument errors and forwarding to an existing window need no
@@ -306,60 +400,47 @@ int main(int argc, char *argv[])
     // through the same path as the Open dialog (folder auto-enqueue,
     // recents, resume). Relative local paths resolve against the caller's
     // working directory.
-    PlayerController player;
+    ReleaseChecker releaseChecker(QStringLiteral(FRAME_VERSION));
+    const bool testProfile = QStandardPaths::isTestModeEnabled();
+    PlayerController player(nullptr, releaseChecker.mode() == "offline");
     PlaybackPreferences preferences(&settings, &player);
     player.setFileDefaults(preferences.fileDefaults());
     QObject::connect(&preferences, &PlaybackPreferences::fileDefaultsChanged, &player, [&] {
         player.setFileDefaults(preferences.fileDefaults());
     });
     PlaylistSession playlist(&player, &settings);
-    playlist.restoreIfEmpty(!parser.positionalArguments().isEmpty() || selftestRun);
+    playlist.setOwnsSavedSession(instance.ownsDefaults());
+    playlist.restoreIfEmpty(!handoffFiles.isEmpty() || selftestRun);
     QObject::connect(&app, &QGuiApplication::aboutToQuit, &playlist, &PlaylistSession::finish);
-    QString startupFile;
-    const QStringList positionalFiles = parser.positionalArguments();
-    for (const QString &arg : positionalFiles) {
-        const QString resolved = player.resolveOpenTarget(arg);
-        if (!resolved.isEmpty()) {
-            startupFile = resolved;
-            break;
-        }
-        qWarning("startup: skipping unopenable argument '%ls'",
-                 qUtf16Printable(arg));
-    }
-
-    // F41: CLI start policy. --start (time) beats --start-frame if both are
-    // given; with neither, the file opens from 0 unless --resume asks for
-    // its saved position. MPV_FORMAT-style validation happens at parse.
-    double cliStartTime = -1.0;
-    qint64 cliStartFrame = -1;
-    const bool cliResume = parser.isSet(resumeOption);
-    const bool cliPaused = parser.isSet(pausedOption);
-    const bool cliEnqueue = !parser.isSet(noEnqueueOption);
-    if (parser.isSet(startOption)) {
-        cliStartTime = parseTimeSpec(parser.value(startOption));
-        if (cliStartTime < 0)
-            qWarning("startup: ignoring unparseable --start value '%ls'",
-                     qUtf16Printable(parser.value(startOption)));
-    } else if (parser.isSet(startFrameOption)) {
-        bool ok = false;
-        cliStartFrame = parser.value(startFrameOption).toLongLong(&ok);
-        if (!ok || cliStartFrame < 0) {
-            cliStartFrame = -1;
-            qWarning("startup: ignoring unparseable --start-frame value '%ls'",
-                     qUtf16Printable(parser.value(startFrameOption)));
-        }
-    }
-    if (cliStartTime >= 0.0 && cliStartFrame >= 0)
-        qWarning("startup: --start and --start-frame are mutually exclusive; using --start");
+    // Resolve startup media through the player's active offline policy.
+    const QString startupFile = handoffFiles.value(0);
+    QObject::connect(&player, &PlayerController::stateChanged, &instance, [&] {
+        const auto state = player.state();
+        instance.setMediaOpen(state != PlayerController::State::Idle && state != PlayerController::State::Error);
+    });
 
     ShortcutManager shortcuts;
     shortcuts.setPlayer(&player);
-    ReleaseChecker releaseChecker(QStringLiteral(FRAME_VERSION));
     MenuBuilder menus;
     // The concrete platform class (native, above) lives entirely behind its
     // factory (A27) — main.cpp never names NativeWindowWin32/Linux/Mac.
     ThumbnailGenerator thumbnails;
     AudioOverview audioOverview;
+    const auto applyNetworkMode = [&] {
+        const bool offline = releaseChecker.mode() == "offline";
+        if (offline) native->cancelFileDialog();
+        player.setOffline(offline);
+        thumbnails.setOffline(offline);
+        audioOverview.setOffline(offline);
+    };
+    applyNetworkMode();
+    QObject::connect(&releaseChecker, &ReleaseChecker::modeChanged, &audioOverview, applyNetworkMode);
+    if (!testProfile)
+        releaseChecker.startSession(instance.sessionId());
+    UpdateHandoff updateHandoff(releaseChecker, instance);
+    LocalFilePicker localFiles;
+    QObject::connect(&releaseChecker, &ReleaseChecker::portableExitRequested, &app,
+                     &QCoreApplication::quit, Qt::QueuedConnection);
     MediaNameFormatter mediaNames;
 
     // Restore the last session's volume before any QML exists, so the OSD
@@ -371,9 +452,17 @@ int main(int argc, char *argv[])
     const QString userConf = QDir::cleanPath(
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
         + QStringLiteral("/../input.conf"));
-    QStringList menuFiles{QCoreApplication::applicationDirPath() + QStringLiteral("/input.conf")};
-    if (QFile::exists(userConf))
-        menuFiles.append(userConf);
+    const auto defaultConf = PlayerController::defaultInputConfPath();
+    const auto allowedMenuFiles = [&] {
+        QStringList paths;
+        const QString fallback = defaultConf.startsWith(QStringLiteral(":/"))
+            ? defaultConf : player.playbackPath(defaultConf);
+        const QString override = player.playbackPath(userConf);
+        if (!fallback.isEmpty()) paths.append(fallback);
+        if (!override.isEmpty() && QFile::exists(override)) paths.append(override);
+        return paths;
+    };
+    QStringList menuFiles = allowedMenuFiles();
     menus.watchFiles(menuFiles);
 
     // F11 (A22): input.conf is the default table; the user's overrides are
@@ -383,7 +472,6 @@ int main(int argc, char *argv[])
     shortcuts.setDefaultBindings(menus.bindingTable(menuFiles));
     shortcuts.applyOverrides(settings.shortcutOverrides());
 
-    bool startupPolicyApplied = false;
     QObject::connect(&player, &PlayerController::fileLoaded, &settings,
                      [&](const QString &path) {
                          qInfo("fileLoaded signal: %ls", qUtf16Printable(path));
@@ -393,9 +481,12 @@ int main(int argc, char *argv[])
                          // F41: the CLI-opened file follows the --start /
                          // --start-frame / --resume policy; every other
                          // playlist entry keeps the classic resume behavior.
-                         const bool isStartupFile = !startupPolicyApplied && sameFilePath(path, startupFile);
-                         if (isStartupFile)
-                             startupPolicyApplied = true;
+                         const QVariantMap policy = instance.takePlaybackOptions(path);
+                         const bool isStartupFile = !policy.isEmpty();
+                         const double cliStartTime = policy.value(QStringLiteral("start"), -1.0).toDouble();
+                         const qint64 cliStartFrame = policy.value(QStringLiteral("startFrame"), -1).toLongLong();
+                         const bool cliResume = policy.value(QStringLiteral("resume")).toBool();
+                         const bool cliPaused = policy.value(QStringLiteral("paused")).toBool();
                          if (isStartupFile && cliStartTime >= 0.0) {
                              qInfo("cli-start: '%ls' at %.3fs (exact)",
                                    qUtf16Printable(path), cliStartTime);
@@ -499,6 +590,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("Shortcuts"), &shortcuts);
     engine.rootContext()->setContextProperty(QStringLiteral("Settings"), &settings);
     engine.rootContext()->setContextProperty(QStringLiteral("ReleaseChecker"), &releaseChecker);
+    engine.rootContext()->setContextProperty(QStringLiteral("LocalFiles"), &localFiles);
+    engine.rootContext()->setContextProperty(QStringLiteral("UpdateHandoff"), &updateHandoff);
     engine.rootContext()->setContextProperty(QStringLiteral("Menus"), &menus);
     engine.rootContext()->setContextProperty(QStringLiteral("Native"), native.get());
     engine.rootContext()->setContextProperty(QStringLiteral("Thumbs"), &thumbnails);
@@ -506,8 +599,18 @@ int main(int argc, char *argv[])
     mediaNames.setCleanupEnabled(settings.value(QStringLiteral("interface/cleanMediaNames"), true).toBool());
     engine.rootContext()->setContextProperty(QStringLiteral("MediaNames"), &mediaNames);
     engine.rootContext()->setContextProperty(QStringLiteral("MenuFiles"), menuFiles);
+    QObject::connect(&player, &PlayerController::offlineChanged, &engine, [&] {
+        const auto paths = allowedMenuFiles();
+        if (paths == menuFiles) return;
+        menuFiles = paths;
+        menus.watchFiles(paths);
+        shortcuts.setDefaultBindings(menus.bindingTable(paths));
+        shortcuts.applyOverrides(settings.shortcutOverrides());
+        engine.rootContext()->setContextProperty(QStringLiteral("MenuFiles"), paths);
+    });
     engine.rootContext()->setContextProperty(QStringLiteral("startupFile"), startupFile);
-    engine.rootContext()->setContextProperty(QStringLiteral("startupEnqueue"), cliEnqueue);
+    engine.rootContext()->setContextProperty(QStringLiteral("WindowSession"), &instance);
+    engine.rootContext()->setContextProperty(QStringLiteral("startupRequest"), startupRequest);
     engine.rootContext()->setContextProperty(QStringLiteral("selftestActive"), selftestRun);
 
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,
@@ -595,24 +698,31 @@ int main(int argc, char *argv[])
         QObject::connect(&player, &PlayerController::pauseChanged, &app, updateAwake);
         QObject::connect(&player, &PlayerController::eofReachedChanged, &app, updateAwake);
 
-        // Files from a later launch open here, through the same path as the
-        // command line, and the window comes forward.
-        QObject::connect(&instance, &SingleInstance::openRequested, window,
-                         [window, &player, &native](const QStringList &files, bool enqueue) {
-                             QStringList targets;
-                             for (const QString &file : files) {
-                                 const QString resolved = player.resolveOpenTarget(file);
-                                 if (!resolved.isEmpty())
-                                     targets.append(resolved);
-                                 else
-                                     qWarning("handoff: skipping unopenable '%ls'", qUtf16Printable(file));
-                             }
-                             if (!targets.isEmpty())
-                                 QMetaObject::invokeMethod(window, "openExternal",
-                                                           Q_ARG(QVariant, QVariant(targets)),
-                                                           Q_ARG(QVariant, QVariant(enqueue)));
-                             native->raiseToFront();
-                         });
+        QObject::connect(window, &QWindow::activeChanged, &instance, [window, &instance] {
+            if (window->isActive()) instance.activated();
+        });
+        deliverExternal = [window, &native](QVariantMap request) {
+            request.insert(QStringLiteral("arguments"), SingleInstance::launchArguments(request));
+            QMetaObject::invokeMethod(window, "openExternalRequest", Q_ARG(QVariant, QVariant(request)));
+            native->raiseToFront();
+        };
+        for (const auto &request : std::as_const(earlyExternalOpens)) deliverExternal(request);
+        earlyExternalOpens.clear();
+#ifdef Q_OS_MACOS
+        QObject::connect(&finder.timer, &QTimer::timeout, window, [&] {
+            const QStringList files = SingleInstance::absoluteInputs(finder.takeFiles());
+            if (files.isEmpty()) return;
+            const QVariantMap request{{QStringLiteral("files"), files}, {QStringLiteral("enqueue"), true}};
+            if (instance.hasMedia() && !settings.flag(QStringLiteral("general/singleInstance"))) {
+                if (!QProcess::startDetached(QCoreApplication::applicationFilePath(), SingleInstance::launchArguments(request)))
+                    qWarning("Finder: could not open a separate player window");
+                return;
+            }
+            instance.setMediaOpen(true);
+            deliverExternal(request);
+        });
+        if (!finder.pendingFiles().isEmpty()) finder.timer.start(0);
+#endif
         QObject::connect(window, &QQuickWindow::frameSwapped, &app,
                          [&firstFrameLogged, t0]() {
                              if (firstFrameLogged)
@@ -645,7 +755,7 @@ int main(int argc, char *argv[])
                                  // needing a fallback glyph must not freeze
                                  // the window while every font is opened.
                              });
-                         });
+                         }, Qt::QueuedConnection);
         // Showing a QML ApplicationWindow during engine.load blocks this
         // thread on the first graphics setup.  Let the event loop present the
         // native frame first, then attach the deferred mpv surface.
@@ -672,7 +782,7 @@ int main(int argc, char *argv[])
                                qUtf16Printable(resumeFile), resumePos);
                          // Persist session state while the window and mpv are
                          // both still alive.
-                         if (window) {
+                         if (window && instance.ownsDefaults()) {
                              QVariantMap geo;
                              geo.insert(QStringLiteral("x"), window->x());
                              geo.insert(QStringLiteral("y"), window->y());
@@ -686,7 +796,7 @@ int main(int argc, char *argv[])
                                      geo.insert(QString::fromLatin1(key), restore.value(QString::fromLatin1(key)));
                              settings.setWindowGeometry(geo);
                          }
-                         settings.setVolume(player.volume());
+                         if (instance.ownsDefaults()) settings.setVolume(player.volume());
                          instance.close();
                          native->setPlaybackActive(false, false);
                          player.prepareForShutdown();
@@ -722,8 +832,12 @@ int main(int argc, char *argv[])
         QObject::connect(readyTimer, &QTimer::timeout, &app,
                          [&, readyTimer, requireHwdec, audioPlaceholder, audioPlaceholderShown]() {
             auto *surface = window ? window->findChild<MpvRenderItem *>() : nullptr;
-            if (!surface || !surface->renderReady())
+            if (!surface)
                 return;
+            if (!surface->renderReady()) {
+                surface->update();
+                return;
+            }
             readyTimer->stop();
             // A previous run parked at EOF saved a resume point at the file
             // tail; the selftest must verify playback from a known state, so
@@ -751,9 +865,13 @@ int main(int argc, char *argv[])
                 QCoreApplication::exit(pass ? 0 : 4);
             });
         });
-        QTimer::singleShot(15000, readyTimer, [readyTimer] {
+        QTimer::singleShot(15000, readyTimer, [readyTimer, window, &player] {
             if (readyTimer->isActive()) {
-                qWarning("SELFTEST FAIL: video surface did not initialize within 15 seconds");
+                auto *surface = window ? window->findChild<MpvRenderItem *>() : nullptr;
+                qWarning() << "SELFTEST FAIL: video surface initialization timed out"
+                           << "exposed" << (window && window->isExposed())
+                           << "surface" << surface << "mpv initialized" << bool(player.handle())
+                           << "player error" << player.lastError();
                 QCoreApplication::exit(4);
             }
         });

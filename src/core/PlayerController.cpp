@@ -1,4 +1,6 @@
 #include "core/PlayerController.h"
+#include "core/OfflineMedia.h"
+#include <QDirListing>
 
 #include "core/ClipboardCapture.h"
 
@@ -9,19 +11,83 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QLocale>
 #include <QMetaObject>
+#include <QPromise>
+#include <QRegularExpression>
 #include <QSet>
 #include <QScopedValueRollback>
 #include <QScopeGuard>
 #include <QStandardPaths>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 
 #include <algorithm>
 #include <cmath>
 
+#ifdef Q_OS_LINUX
+#include <sys/stat.h>
+#endif
+
 namespace {
+
+#ifdef Q_OS_LINUX
+QString audioOutputs(mpv_handle *handle)
+{
+    char *value = mpv_get_property_string(handle, "ao");
+    const QString outputs = QString::fromUtf8(value);
+    mpv_free(value);
+    return outputs;
+}
+
+QString localPulseHost()
+{
+    QString configured = qEnvironmentVariable("PULSE_SERVER");
+    if (configured.startsWith(QStringLiteral("unix:"))) configured.remove(0, 5);
+    const auto localSocket = [](const QString &path) -> QString {
+        // Pulse parses whitespace as a list of alternate server addresses.
+        if (!path.startsWith(u'/') || path.contains(QRegularExpression(QStringLiteral("\\s")))) return {};
+        const QFileInfo info(path);
+        const QString directory = OfflineMedia::localPath(info.path());
+        if (directory.isEmpty()) return {};
+        const QString resolved = QDir(directory).filePath(info.fileName());
+        struct stat attributes{};
+        if (::lstat(QFile::encodeName(resolved).constData(), &attributes) != 0 || !S_ISSOCK(attributes.st_mode))
+            return {};
+        return QStringLiteral("unix:") + resolved;
+    };
+    const QString runtime = qEnvironmentVariable("PULSE_RUNTIME_PATH");
+    const QString userRuntime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    for (const auto &candidate : {configured,
+             runtime.isEmpty() ? QString() : QDir(runtime).filePath(QStringLiteral("native")),
+             userRuntime.isEmpty() ? QString() : userRuntime + QStringLiteral("/pulse/native"),
+             QStringLiteral("/run/pulse/native")}) {
+        const QString host = localSocket(candidate);
+        if (!host.isEmpty()) return host;
+    }
+    // An explicit Unix address also disables libpulse's default-server lookup
+    // and autospawn. A missing socket then falls through to the next driver.
+    return QStringLiteral("unix:/dev/null");
+}
+
+QStringList hardwareAlsaDevices()
+{
+    static const QRegularExpression playbackDevice(QStringLiteral(R"(\ApcmC(\d+)D(\d+)p\z)"));
+    QStringList devices;
+    const QDir hardware(QStringLiteral("/dev/snd"));
+    for (const auto &name : hardware.entryList(QDir::System | QDir::NoSymLinks, QDir::Name)) {
+        const auto match = playbackDevice.match(name);
+        struct stat attributes{};
+        if (match.hasMatch() && ::lstat(QFile::encodeName(hardware.filePath(name)).constData(), &attributes) == 0
+            && S_ISCHR(attributes.st_mode)) {
+            devices.append(QStringLiteral("alsa/plughw:%1,%2").arg(match.captured(1), match.captured(2)));
+        }
+    }
+    return devices;
+}
+#endif
 
 constexpr const char *kPlaybackInfoProperties[] = {
     "video-dec-params", "video-params", "audio-params", "video-codec",
@@ -184,8 +250,8 @@ void PlayerController::scheduleMpvEvents()
         m_eventWakeupQueued.store(false);
 }
 
-PlayerController::PlayerController(QObject *parent)
-    : QObject(parent)
+PlayerController::PlayerController(QObject *parent, bool offline)
+    : QObject(parent), m_offline(offline)
 {
     initMpv();
     if (m_mpv) {
@@ -226,9 +292,13 @@ PlayerController::~PlayerController()
     }
 }
 
-QString PlayerController::defaultInputConfPath() const
+QString PlayerController::defaultInputConfPath()
 {
+#ifdef Q_OS_MACOS
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/../Resources/input.conf");
+#else
     return QCoreApplication::applicationDirPath() + QStringLiteral("/input.conf");
+#endif
 }
 
 QString PlayerController::userInputConfPath() const
@@ -298,10 +368,11 @@ void PlayerController::initMpv()
     mpv_set_option_string(m_mpv, "sub-font-provider", "none");
     mpv_set_option_string(m_mpv, "osd-font-provider", "none");
 
-    const QString userConf = userInputConfPath();
-    const QString confPath = QFile::exists(userConf) ? userConf : defaultInputConfPath();
-    mpv_set_option_string(m_mpv, "input-conf",
-                          QDir::toNativeSeparators(confPath).toUtf8().constData());
+    const QString userConf = playbackPath(userInputConfPath());
+    const QString confPath = !userConf.isEmpty() && QFile::exists(userConf)
+        ? userConf : playbackPath(defaultInputConfPath());
+    if (!confPath.isEmpty())
+        mpv_set_option_string(m_mpv, "input-conf", QDir::toNativeSeparators(confPath).toUtf8().constData());
 
     // Diagnostic override, same spirit as FRAME_HWDEC above: a ';'-separated
     // list of raw mpv options applied last, so an isolation test can change
@@ -317,11 +388,16 @@ void PlayerController::initMpv()
                 continue;
             const QByteArray key = part.left(eq).trimmed().toUtf8();
             const QByteArray value = part.mid(eq + 1).trimmed().toUtf8();
+            if (m_offline && !((key == "ao" || key == "vo") && value == "null")
+                && !(key == "audio" && value == "no") && !(key == "hwdec" && value == "no")
+                && key != "pause") continue;
             const int rc = mpv_set_option_string(m_mpv, key.constData(), value.constData());
             qInfo("FRAME_MPV_OPTS: %s=%s -> %d", key.constData(), value.constData(), rc);
         }
     }
 
+    // An on_load hook must run before each source is opened, including queued media.
+    mpv_set_option_string(m_mpv, "prefetch-playlist", "no");
     if (mpv_initialize(m_mpv) < 0) {
         mpv_terminate_destroy(m_mpv);
         m_mpv = nullptr;
@@ -338,6 +414,12 @@ void PlayerController::initMpv()
     // off, this handle is the only client; reading once here, before anything
     // can be queued, lets the core reach idle ahead of the first command.
     mpv_wait_event(m_mpv, 0);
+#ifdef Q_OS_LINUX
+    m_onlineAudioOutputs = audioOutputs(m_mpv);
+    m_onlinePulseHost = mpvProperty(QStringLiteral("pulse-host")).toString();
+    m_audioDevices = {QVariantMap{{QStringLiteral("name"), QStringLiteral("auto")}}};
+    if (m_offline) applyOfflineAudioDevice(QStringLiteral("auto"));
+#endif
 
     mpv_set_wakeup_callback(m_mpv, mpvWakeup, this);
     // info: pipe mpv's own log into the rotating file log; the logger rotates at 5MB.
@@ -379,7 +461,9 @@ void PlayerController::initMpv()
 
 void PlayerController::observeProperties()
 {
+#ifndef Q_OS_LINUX
     mpv_observe_property(m_mpv, 0, "audio-device-list", MPV_FORMAT_NODE);
+#endif
     mpv_observe_property(m_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
     mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
     mpv_observe_property(m_mpv, 0, "pause", MPV_FORMAT_FLAG);
@@ -531,7 +615,8 @@ void PlayerController::finishFileMetadata()
         if (!current()) return;
         clearLoadPending();
         if (!current()) return;
-        m_currentFile = normalizeLocalPath(m_fileMetadata[Path].toString());
+        const QString loadedPath = m_fileMetadata[Path].toString();
+        m_currentFile = m_offline ? playbackPath(loadedPath) : normalizeLocalPath(loadedPath);
         if (m_unavailableFiles.removeAll(m_currentFile)) emit unavailableFilesChanged();
         if (!current()) return;
         m_captureReady = true;
@@ -677,6 +762,7 @@ void PlayerController::drainMpvEvents()
                     const int result = mpv_set_property_string(m_mpv, key.constData(), value.constData());
                     if (result < 0) qWarning("preferences: %s: %s", key.constData(), mpv_error_string(result));
                 }
+                if (m_offline) guardOfflineLoad();
                 ++m_presentationGeneration;
                 m_presentationFileLoaded = false;
                 m_presentationFrameReady = false;
@@ -891,7 +977,9 @@ void PlayerController::drainMpvEvents()
                 QSet<QString> queuedFiles;
                 for (auto &entry : m_playlist) {
                     auto item = entry.toMap();
-                    const auto path = normalizeLocalPath(item.value(QStringLiteral("filename")).toString());
+                    const QString source = item.value(QStringLiteral("filename")).toString();
+                    const QString approved = m_offline ? playbackPath(source) : normalizeLocalPath(source);
+                    const QString path = approved.isEmpty() ? source : approved;
                     item.insert(QStringLiteral("filename"), path);
                     entry = item;
                     queuedFiles.insert(path);
@@ -1258,11 +1346,284 @@ void PlayerController::drainMpvEvents()
         scheduleMpvEvents();
 }
 
+bool PlayerController::allowsSource(const QString &path) const
+{
+    return !m_offline || !OfflineMedia::localPath(path).isEmpty();
+}
+
+#ifdef Q_OS_LINUX
+void PlayerController::applyOfflineAudioDevice(const QString &requested)
+{
+    const QStringList hardware = hardwareAlsaDevices();
+    QString device = requested;
+    QString outputs = QStringLiteral("pipewire,pulse,null");
+    if (device == QStringLiteral("pulse") || device.startsWith(QStringLiteral("pulse/"))) {
+        outputs = QStringLiteral("pulse,pipewire,null");
+    } else if (device == QStringLiteral("pipewire") || device.startsWith(QStringLiteral("pipewire/"))) {
+        // Native PipeWire connects to Unix sockets. Its device name is a sink ID.
+    } else if (hardware.contains(device)) {
+        outputs = QStringLiteral("alsa,pipewire,pulse,null");
+    } else if (!hardware.isEmpty()) {
+        // Avoid ALSA's default PCM alias. Custom PCM plug-ins can use the network.
+        device = hardware.first();
+        outputs = QStringLiteral("pipewire,pulse,alsa,null");
+    } else {
+        device = QStringLiteral("auto");
+    }
+    if (m_onlineAudioOutputs == QStringLiteral("null")) outputs = m_onlineAudioOutputs;
+
+    const QString pulse = localPulseHost();
+    if (audioOutputs(m_mpv) == outputs
+        && mpvProperty(QStringLiteral("audio-device")).toString() == device
+        && mpvProperty(QStringLiteral("pulse-host")).toString() == pulse) return;
+    mpv_set_property_string(m_mpv, "ao", "null");
+    if (mpv_set_property_string(m_mpv, "pulse-host", pulse.toUtf8().constData()) < 0) {
+        // A build without Pulse support may not recognize the host option.
+        QStringList supported = outputs.split(u',');
+        supported.removeAll(QStringLiteral("pulse"));
+        outputs = supported.join(u',');
+    }
+    if (mpv_set_property_string(m_mpv, "audio-device", device.toUtf8().constData()) >= 0)
+        mpv_set_property_string(m_mpv, "ao", outputs.toUtf8().constData());
+}
+#endif
+
+void PlayerController::refreshAudioDevices()
+{
+#ifdef Q_OS_LINUX
+    if (m_audioDeviceRefreshPending) return;
+    m_audioDeviceRefreshPending = true;
+    auto *watcher = new QFutureWatcher<QVariantList>(this);
+    connect(watcher, &QFutureWatcher<QVariantList>::finished, this, [this, watcher] {
+        m_audioDeviceRefreshPending = false;
+        const auto devices = watcher->result();
+        if (devices != m_audioDevices) {
+            m_audioDevices = devices;
+            emit audioDevicesChanged();
+        }
+        watcher->deleteLater();
+    });
+    QPromise<QVariantList> result;
+    watcher->setFuture(result.future());
+    QThreadPool::globalInstance()->start([result = std::move(result)]() mutable {
+        result.start();
+        QVariantList devices{QVariantMap{{QStringLiteral("name"), QStringLiteral("auto")}}};
+        // Reading mpv's list can leave a hotplug connection open until the
+        // core exits. Keep it outside the playback core and pin Pulse to Unix.
+        if (auto *probe = mpv_create()) {
+            mpv_set_option_string(probe, "config", "no");
+            mpv_set_option_string(probe, "load-scripts", "no");
+            mpv_set_option_string(probe, "terminal", "no");
+            const QString pulse = localPulseHost();
+            const int pinned = mpv_set_option_string(probe, "pulse-host", pulse.toUtf8().constData());
+            if (pinned >= 0 && mpv_initialize(probe) >= 0) {
+                mpv_wait_event(probe, 0);
+                mpv_node node{};
+                if (mpv_get_property(probe, "audio-device-list", MPV_FORMAT_NODE, &node) >= 0) {
+                    for (const auto &entry : nodeToVariant(&node).toList()) {
+                        const QString name = entry.toMap().value(QStringLiteral("name")).toString();
+                        if (name == QStringLiteral("pipewire") || name.startsWith(QStringLiteral("pipewire/"))
+                            || name == QStringLiteral("pulse") || name.startsWith(QStringLiteral("pulse/")))
+                            devices.append(entry);
+                    }
+                    mpv_free_node_contents(&node);
+                }
+            }
+            mpv_terminate_destroy(probe);
+        }
+        for (const auto &device : hardwareAlsaDevices()) {
+            devices.append(QVariantMap{{QStringLiteral("name"), device},
+                                       {QStringLiteral("description"), device}});
+        }
+        result.addResult(devices);
+        result.finish();
+    });
+#endif
+}
+
+void PlayerController::setOffline(bool offline)
+{
+    if (m_offline == offline) return;
+    m_offline = offline;
+    m_resumeOfflineFile.clear();
+    if (offline && m_mpv && !m_stopping) {
+        // An already-open demuxer keeps its original network permissions.
+        // Reopen local media at the same position, or stop a remote stream.
+        const QString audio = mpvProperty(QStringLiteral("audio-device")).toString();
+#ifndef Q_OS_LINUX
+        if (!audio.isEmpty() && audio != QStringLiteral("auto")
+            && !audio.startsWith(QStringLiteral("wasapi/")) && !audio.startsWith(QStringLiteral("coreaudio/")))
+            mpv_set_property_string(m_mpv, "audio-device", "auto");
+#endif
+        const QString path = mpvProperty(QStringLiteral("path")).toString();
+        const QString local = OfflineMedia::localPath(path);
+        const QByteArray index = QByteArray::number(mpvProperty(QStringLiteral("playlist-pos")).toInt());
+        if (!local.isEmpty()) {
+            m_resumeOfflineFile = local;
+            m_resumeOfflinePosition = mpvProperty(QStringLiteral("time-pos")).toDouble();
+        }
+        if (!path.isEmpty()) {
+            const char *stop[] = {"playlist-play-index", "none", nullptr};
+            mpv_command(m_mpv, stop);
+        }
+#ifdef Q_OS_LINUX
+        applyOfflineAudioDevice(audio);
+#endif
+        if (!local.isEmpty()) {
+            const char *select[] = {"playlist-play-index", index.constData(), nullptr};
+            mpv_command(m_mpv, select);
+        }
+        if (m_loadHookPending) guardOfflineLoad();
+        // A shader selected while online might live on a network share.
+        const char *clearShaders[] = {"change-list", "glsl-shaders", "clr", "", nullptr};
+        mpv_command(m_mpv, clearShaders);
+    }
+#ifdef Q_OS_LINUX
+    if (!offline && m_mpv && !m_stopping) {
+        mpv_set_property_string(m_mpv, "pulse-host", m_onlinePulseHost.toUtf8().constData());
+        mpv_set_property_string(m_mpv, "ao", m_onlineAudioOutputs.toUtf8().constData());
+    }
+#endif
+    emit offlineChanged();
+}
+
+void PlayerController::guardOfflineLoad()
+{
+    const QString source = mpvProperty(QStringLiteral("stream-open-filename")).toString();
+    const QString local = OfflineMedia::localPath(source);
+    const QString subtitleMode = mpvProperty(QStringLiteral("sub-auto")).toString();
+    if (local.isEmpty() || !OfflineMedia::restrictDecoder(m_mpv, true)
+        || mpv_set_property_string(m_mpv, "stream-open-filename", local.toUtf8().constData()) < 0) {
+        // on_load runs before mpv opens the stream. Leave it only with an
+        // empty in-memory source, including on restored or advanced entries.
+        mpv_set_property_string(m_mpv, "stream-open-filename", "memory://");
+        const char *stop[] = {"playlist-play-index", "none", nullptr};
+        mpv_command(m_mpv, stop);
+        return;
+    }
+    if (local == m_resumeOfflineFile) {
+        const QByteArray start = QByteArray::number(m_resumeOfflinePosition, 'f', 3);
+        mpv_set_property_string(m_mpv, "file-local-options/start", start.constData());
+    }
+    m_resumeOfflineFile.clear();
+
+    // mpv's own sibling scan may open arbitrary symlinks. Supply only
+    // matching local subtitle files, retaining the user's loading mode.
+    if (subtitleMode.isEmpty() || subtitleMode == QStringLiteral("no")) return;
+    const QFileInfo media(local);
+    const QString stem = media.completeBaseName();
+    const QSet<QString> suffixes{QStringLiteral("srt"), QStringLiteral("ass"), QStringLiteral("ssa"),
+                                QStringLiteral("vtt"), QStringLiteral("sub"), QStringLiteral("lrc")};
+    QList<QByteArray> names;
+    for (const auto &entry : QDirListing(media.absolutePath())) {
+        const QString name = entry.fileName();
+        if (!suffixes.contains(QFileInfo(name).suffix().toLower())) continue;
+        const QString base = QFileInfo(name).completeBaseName();
+        if (subtitleMode != QStringLiteral("all") && base.compare(stem, Qt::CaseInsensitive) != 0
+            && !(subtitleMode == QStringLiteral("fuzzy") && base.contains(stem, Qt::CaseInsensitive))) continue;
+        const QString subtitle = OfflineMedia::localPath(entry.filePath());
+        if (!subtitle.isEmpty() && QFileInfo(subtitle).isFile()) names.append(subtitle.toUtf8());
+    }
+    if (names.isEmpty()) return;
+    QVector<mpv_node> values(names.size());
+    for (qsizetype i = 0; i < names.size(); ++i) {
+        values[i].format = MPV_FORMAT_STRING;
+        values[i].u.string = names[i].data();
+    }
+    mpv_node_list list{static_cast<int>(values.size()), values.data(), nullptr};
+    mpv_node node{};
+    node.format = MPV_FORMAT_NODE_ARRAY;
+    node.u.list = &list;
+    mpv_set_property(m_mpv, "file-local-options/sub-files", MPV_FORMAT_NODE, &node);
+}
+
+bool PlayerController::prepareOfflineCommand(QStringList &args)
+{
+    const QString name = args.first();
+    const QString key = args.value(1);
+    if (name == "loadfile" || name == "sub-add" || name == "audio-add" || name == "video-add") {
+        if (args.size() < 2 || args.size() > 3) return false;
+        const QString local = playbackPath(key);
+        if (local.isEmpty()) return false;
+        args[1] = local;
+        return true;
+    }
+    if (name == "script-message") return key.startsWith(QStringLiteral("app-"));
+    if (name == "change-list") {
+        if ((key == "alang" || key == "slang" || key == "glsl-shaders") && args.value(2) == "clr")
+            return true;
+        if (key != "glsl-shaders" || args.value(2) != "append" || args.size() != 4) return false;
+        const QString local = OfflineMedia::localPath(args[3]);
+        if (local.isEmpty()) return false;
+        args[3] = local;
+        return true;
+    }
+    if (name == "screenshot") {
+        const QString directory = mpvProperty(QStringLiteral("screenshot-directory")).toString();
+        const QString local = playbackPath(directory.isEmpty() ? QDir::currentPath() : directory);
+        const QString format = mpvProperty(QStringLiteral("screenshot-template")).toString();
+        const bool safeFormat = !format.contains(u'/') && !format.contains(u'\\') && !format.contains(u':')
+            && !format.contains(QStringLiteral("%x")) && !format.contains(QStringLiteral("%X"))
+            && !format.contains(QStringLiteral("%{"));
+        return !local.isEmpty() && safeFormat && (local == directory
+            || mpv_set_property_string(m_mpv, "screenshot-directory", local.toUtf8().constData()) >= 0);
+    }
+    if (name == "set" && key == "screenshot-directory" && args.size() == 3) {
+        const QString local = OfflineMedia::localPath(args[2]);
+        if (local.isEmpty()) return false;
+        args[2] = local;
+        return true;
+    }
+    if (name == "set" && key == "screenshot-template") {
+        const QString format = args.value(2);
+        return !format.contains(u'/') && !format.contains(u'\\') && !format.contains(u':')
+            && !format.contains(QStringLiteral("%x")) && !format.contains(QStringLiteral("%X"))
+            && !format.contains(QStringLiteral("%{"));
+    }
+    if (name == "set" && key == "af")
+        return args.value(2).isEmpty() || args.value(2) == "dynaudnorm";
+    if (name == "set" && key == "audio-device") {
+#ifdef Q_OS_LINUX
+        return args.size() == 3;
+#else
+        // Custom network audio sinks are an online-only preference.
+        return args.value(2).isEmpty() || args.value(2) == "auto"
+            || args.value(2).startsWith(QStringLiteral("wasapi/")) || args.value(2).startsWith(QStringLiteral("coreaudio/"));
+#endif
+    }
+    // Remapped keys can contain arbitrary mpv commands. Only the playback
+    // controls Frame supports may reach mpv in this mode.
+    static const QSet<QString> properties{
+        "aid", "sid", "sub", "audio", "video", "pause", "mute", "volume", "speed", "chapter",
+        "ab-loop-a", "ab-loop-b", "loop-playlist", "loop-file", "playlist-pos", "playlist-current-pos",
+        "video-pan-x", "video-pan-y", "video-zoom", "video-rotate", "video-aspect-override", "video-sync",
+        "deinterlace", "audio-delay", "sub-delay", "sub-visibility", "sub-pos", "sub-font-size", "sub-color",
+        "sub-border-size", "sub-margin-y-offset", "sub-margin-y", "sub-auto", "subs-fallback", "slang", "alang",
+        "hwdec", "demuxer-max-bytes", "screenshot-format", "msg-level"
+    };
+    if (name == "set" || name == "cycle" || name == "cycle-values" || name == "add")
+        return properties.contains(key);
+    static const QSet<QString> commands{"seek", "sub-seek", "frame-step", "frame-back-step", "stop",
+        "playlist-next", "playlist-prev", "playlist-clear", "playlist-play-index", "playlist-remove",
+        "playlist-move", "playlist-shuffle", "playlist-unshuffle"};
+    return commands.contains(name);
+}
+
+QString PlayerController::playbackPath(const QString &path) const
+{
+    return m_offline ? OfflineMedia::localPath(path) : path;
+}
+
 void PlayerController::openFile(const QString &filePath)
 {
     if (m_stopping) return;
-    m_loadingFile = normalizeLocalPath(filePath);
-    command({QStringLiteral("loadfile"), loadArgFromPath(filePath)});
+    const QString source = playbackPath(filePath);
+    if (m_offline && source.isEmpty()) {
+        emit errorOccurred(tr("Fully offline mode can only open files on local storage."));
+        return;
+    }
+    m_loadingFile = m_offline ? source : normalizeLocalPath(source);
+    command({QStringLiteral("loadfile"), m_offline ? source : loadArgFromPath(source)});
     m_eofReached = false;
     m_position = 0.0;
     m_duration = 0.0;
@@ -1284,8 +1645,11 @@ QString PlayerController::fileForPlaylistEntry(qint64 id) const
 {
     for (const auto &entry : mpvProperty(QStringLiteral("playlist")).toList()) {
         const auto map = entry.toMap();
-        if (map.value(QStringLiteral("id")).toLongLong() == id)
-            return normalizeLocalPath(map.value(QStringLiteral("filename")).toString());
+        if (map.value(QStringLiteral("id")).toLongLong() == id) {
+            const QString source = map.value(QStringLiteral("filename")).toString();
+            const QString approved = m_offline ? playbackPath(source) : normalizeLocalPath(source);
+            return approved.isEmpty() ? source : approved;
+        }
     }
     return {};
 }
@@ -1303,7 +1667,8 @@ void PlayerController::reportPlaybackError(const QString &path)
 {
     m_failedFile = path;
     const bool local = !path.contains(QStringLiteral("://"));
-    m_playbackError = local && !path.isEmpty() && !QFileInfo::exists(path)
+    const QString approved = playbackPath(path);
+    m_playbackError = local && !approved.isEmpty() && !QFileInfo::exists(approved)
         ? QStringLiteral("This file was moved, renamed or is no longer available.")
         : local ? QStringLiteral("Frame couldn't play this file. It may be damaged or use an unsupported format.")
                 : QStringLiteral("Frame couldn't open this stream. Check the address and your connection.");
@@ -1323,7 +1688,7 @@ void PlayerController::retryFailedFile()
     if (m_failedFile.isEmpty()) return;
     const QString path = m_failedFile;
     for (qsizetype i = 0; i < m_playlist.size(); ++i) {
-        if (normalizeLocalPath(m_playlist.at(i).toMap().value(QStringLiteral("filename")).toString()) == path) {
+        if (m_playlist.at(i).toMap().value(QStringLiteral("filename")).toString() == path) {
             playlistPlayIndex(static_cast<int>(i));
             return;
         }
@@ -1667,6 +2032,10 @@ void PlayerController::rememberChangedTracks()
         const auto after = selectedTrack(tracks, type);
         const bool touched = type == "audio" ? m_audioTrackTouched : m_subtitleTrackTouched;
         if (before.value("id") == after.value("id") && !touched) continue;
+        // mpv deselects the active track when its audio output fails. The
+        // underlying aid option distinguishes that failure from choosing Off.
+        if (type == "audio" && after.isEmpty() && mpvProperty(QStringLiteral("options/aid")).toString() != "no")
+            continue;
         auto &preference = type == "audio" ? m_audioPreference : m_subtitlePreference;
         preference.remember(tracks, type, after.isEmpty() ? -1 : after.value("id").toInt());
     }
@@ -1778,6 +2147,15 @@ QString PlayerController::resolveOpenTarget(const QString &text) const
     if (candidate.isEmpty() || candidate.contains(QLatin1Char('\n')))
         return {};
 
+    if (m_offline) {
+        const QString path = playbackPath(candidate);
+        if (path.isEmpty()) return {};
+        const QFileInfo info(path);
+        const bool supported = isMediaSuffix(info.suffix())
+            || isMediaSuffix(QFileInfo(candidate).suffix());
+        return (info.isDir() || (supported && info.isFile())) ? path : QString();
+    }
+
     // A Windows drive letter parses as a QUrl with a single-character
     // scheme ("c:/x" -> scheme "c"), so it must be ruled out before any
     // URL handling or every local path is mistaken for a stream.
@@ -1818,6 +2196,9 @@ QString PlayerController::resolveOpenTarget(const QString &text) const
 
 QVariant PlayerController::mpvProperty(const QString &name) const
 {
+#ifdef Q_OS_LINUX
+    if (name == QStringLiteral("audio-device-list")) return m_audioDevices;
+#endif
     if (!m_mpv)
         return {};
     mpv_node node;
@@ -1844,9 +2225,8 @@ void PlayerController::handleScreenshotLog(const QString &level, const QString &
     if (level == QStringLiteral("info")) {
         if (!text.startsWith(savedPrefix) || !text.endsWith(QLatin1Char('\'')))
             return;
-        const QString written = text.mid(savedPrefix.size(), text.size() - savedPrefix.size() - 1);
-        if (written.isEmpty())
-            return;
+        const QString written = playbackPath(text.mid(savedPrefix.size(), text.size() - savedPrefix.size() - 1));
+        if (written.isEmpty()) return;
         const QFileInfo info(QDir::fromNativeSeparators(written));
         const QString absolute = QDir::cleanPath(info.isAbsolute()
             ? info.filePath() : QDir::current().absoluteFilePath(info.filePath()));
@@ -1939,11 +2319,11 @@ void PlayerController::playlistAppendFiles(const QStringList &paths, bool startI
     // autostart; the rest always append passively.
     bool first = true;
     for (const QString &path : paths) {
-        if (path.isEmpty())
+        if (path.isEmpty() || !allowsSource(path))
             continue;
         const bool autostart = startIfIdle && first;
         first = false;
-        command({QStringLiteral("loadfile"), loadArgFromPath(path),
+        command({QStringLiteral("loadfile"), m_offline ? path : loadArgFromPath(path),
                  autostart ? QStringLiteral("append-play") : QStringLiteral("append")});
     }
 }
@@ -1970,15 +2350,15 @@ void PlayerController::playlistAppendAndPlay(const QStringList &paths, int selec
     m_playAppendedStartReply = 0;
     selectedIndex = qBound(0, selectedIndex, int(paths.size()) - 1);
     // Preserve the default's first nonempty-file behavior for drop lists.
-    if (paths.at(selectedIndex).isEmpty()) {
+    if (paths.at(selectedIndex).isEmpty() || !allowsSource(paths.at(selectedIndex))) {
         selectedIndex = 0;
-        while (selectedIndex < paths.size() && paths.at(selectedIndex).isEmpty())
+        while (selectedIndex < paths.size() && (paths.at(selectedIndex).isEmpty() || !allowsSource(paths.at(selectedIndex))))
             ++selectedIndex;
         if (selectedIndex == paths.size()) return;
     }
     for (int i = 0; i < paths.size(); ++i) {
         const QString &path = paths.at(i);
-        if (path.isEmpty()) continue;
+        if (path.isEmpty() || !allowsSource(path)) continue;
         if (i == selectedIndex) {
             m_playAppendedEntry = -1;
             m_playAppendedReply = m_nextReplyId;
@@ -1988,7 +2368,7 @@ void PlayerController::playlistAppendAndPlay(const QStringList &paths, int selec
             if (m_idleActive)
                 markLoadPending(m_nextReplyId);
         }
-        command({QStringLiteral("loadfile"), loadArgFromPath(path), QStringLiteral("append")});
+        command({QStringLiteral("loadfile"), m_offline ? path : loadArgFromPath(path), QStringLiteral("append")});
     }
 }
 
@@ -2030,17 +2410,17 @@ void PlayerController::playlistShuffle()
 namespace {
 
 // Media files directly inside <dir>, absolute, in natural order.
-QStringList sortedMediaFilesIn(const QDir &dir)
+QStringList sortedMediaFilesIn(const QDir &dir, bool offline)
 {
     // Filter by extension by hand instead of QDir name filters: wildcard
     // matching case sensitivity is platform-dependent, while the contract
     // requires case-insensitive matching everywhere.
-    const QFileInfoList allFiles = dir.entryInfoList(QDir::Files);
-    QStringList names;
-    names.reserve(allFiles.size());
-    for (const QFileInfo &entry : allFiles) {
-        if (isMediaSuffix(entry.suffix()))
-            names.append(entry.fileName());
+    QList<QPair<QString, QString>> files;
+    for (const auto &entry : QDirListing(dir.absolutePath())) {
+        const QString name = entry.fileName();
+        if (!isMediaSuffix(QFileInfo(name).suffix())) continue;
+        const QString path = offline ? OfflineMedia::localPath(entry.filePath()) : entry.filePath();
+        if (!path.isEmpty() && QFileInfo(path).isFile()) files.append({name, path});
     }
 
     // QDir's own Name ordering is plain lexicographic (b10 before b2);
@@ -2062,15 +2442,15 @@ QStringList sortedMediaFilesIn(const QDir &dir)
     QCollator collator{sortLocale};
     collator.setNumericMode(true);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
-    std::sort(names.begin(), names.end(),
-              [&collator](const QString &a, const QString &b) {
-                  return collator.compare(a, b) < 0;
+    std::sort(files.begin(), files.end(),
+              [&collator](const auto &a, const auto &b) {
+                  return collator.compare(a.first, b.first) < 0;
               });
 
     QStringList result;
-    result.reserve(names.size());
-    for (const QString &name : names)
-        result.append(dir.absoluteFilePath(name));
+    result.reserve(files.size());
+    for (const auto &file : files)
+        result.append(file.second);
     return result;
 }
 
@@ -2081,23 +2461,25 @@ QStringList PlayerController::siblingMediaFiles(const QString &path) const
     // Accept the same path shapes as the loadfile plumbing (plain local
     // paths, file:// URLs from the playlist model) so the caller can pass
     // playlist "filename" entries as-is.
-    const QFileInfo info(normalizeLocalPath(path));
+    const QString local = m_offline ? playbackPath(path) : normalizeLocalPath(path);
+    if (local.isEmpty()) return {};
+    const QFileInfo info(local);
     if (!info.isFile())
         return {};
-    return sortedMediaFilesIn(QDir(info.absolutePath()));
+    return sortedMediaFilesIn(QDir(info.absolutePath()), m_offline);
 }
 
 QStringList PlayerController::expandMediaPaths(const QStringList &paths) const
 {
     QStringList out;
     for (const QString &path : paths) {
-        if (path.isEmpty())
-            continue;
-        const QFileInfo info(normalizeLocalPath(path));
+        const QString local = m_offline ? playbackPath(path) : normalizeLocalPath(path);
+        if (local.isEmpty()) continue;
+        const QFileInfo info(local);
         if (info.isDir())
-            out.append(sortedMediaFilesIn(QDir(info.absoluteFilePath())));
+            out.append(sortedMediaFilesIn(QDir(info.absoluteFilePath()), m_offline));
         else
-            out.append(path);
+            out.append(m_offline ? local : path);
     }
     return out;
 }
@@ -2108,10 +2490,21 @@ void PlayerController::loadShader(const QString &shaderPath)
              QStringLiteral("append"), QDir::fromNativeSeparators(shaderPath)});
 }
 
-quint64 PlayerController::command(const QStringList &args)
+quint64 PlayerController::command(const QStringList &input)
 {
-    if (!m_mpv || m_stopping || args.isEmpty())
+    QStringList args = input;
+    if (!m_mpv || m_stopping || args.isEmpty() || (m_offline && !prepareOfflineCommand(args)))
         return 0;
+
+#ifdef Q_OS_LINUX
+    // Apply device changes synchronously so an online preference cannot be
+    // queued behind the policy transition into Fully offline.
+    if (args.size() == 3 && args[0] == QStringLiteral("set") && args[1] == QStringLiteral("audio-device")) {
+        if (m_offline) applyOfflineAudioDevice(args[2]);
+        else mpv_set_property_string(m_mpv, "audio-device", args[2].toUtf8().constData());
+        return 0;
+    }
+#endif
 
     if (args.size() >= 2 && args.at(1) == QStringLiteral("pause")) {
         if (args.at(0) == QStringLiteral("cycle")) { togglePause(); return 0; }

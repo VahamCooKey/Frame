@@ -1,0 +1,19 @@
+Template: frame/update-mode
+Type: select
+Choices-C: automatic, notify, offline
+Choices: Automatic, Notify me, Fully offline
+Default: automatic
+Description: How should Frame handle updates?
+ Automatic downloads updates and offers to install them the next time you
+ start Frame. Notify me checks for updates and lets you choose when to
+ download them. Fully offline disables update checks and other network
+ access in Frame. You can change this in Frame's settings.
+
+Template: frame/update-frequency
+Type: select
+Choices-C: daily, weekly, monthly
+Choices: Daily, Weekly, Monthly
+Default: daily
+Description: How often should Frame check for updates?
+ This schedule applies while Automatic or Notify me is selected. You can
+ change it in Frame's settings.

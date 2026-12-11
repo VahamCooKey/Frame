@@ -2,6 +2,7 @@
 #include <QSignalSpy>
 #include <QThread>
 #include <QLocalSocket>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #include <atomic>
@@ -22,6 +23,10 @@ private slots:
     void reentrantClose();
     void nobodyListening();
     void forwardsFilesToListener();
+    void windowLifetimes();
+    void standaloneStillCompletesWelcome();
+    void groupedLaunchAndPreferences();
+    void playbackFlagsApplyOnlyToTheirFile();
 };
 
 static QString uniqueName()
@@ -29,6 +34,108 @@ static QString uniqueName()
     return QStringLiteral("frame-test-%1-%2")
         .arg(QCoreApplication::applicationPid())
         .arg(QRandomGenerator::global()->generate());
+}
+
+void TestSingleInstance::windowLifetimes()
+{
+    QTemporaryDir registry;
+    QVERIFY(registry.isValid());
+    const QVariantMap media{{"files", QStringList{"a.mkv"}}};
+    QString initial;
+    {
+        auto original = std::make_unique<SingleInstance>();
+        QVERIFY(!original->routeOrJoin(media, false, false, registry.path()));
+        initial = original->sessionId();
+        QVERIFY(!initial.isEmpty());
+        QVERIFY(original->ownsDefaults());
+        QVERIFY(original->isPrimaryWindow());
+        SingleInstance second;
+        // The default starts a new owner of playback while A is loaded.
+        QVERIFY(!second.routeOrJoin(media, false, false, registry.path()));
+        QCOMPARE(second.sessionId(), initial);
+        QVERIFY(!second.ownsDefaults());
+        QVERIFY(!second.isPrimaryWindow());
+        QVERIFY(second.hasOtherMedia());
+        second.setMediaOpen(false);
+        QVERIFY(!original->hasOtherMedia());
+        QVERIFY(original->hasOtherWindows());
+        original.reset();
+        QVERIFY(second.isPrimaryWindow());
+        QVERIFY(!second.ownsDefaults()); // closing order cannot overwrite A's restore point
+        QVERIFY(!second.hasOtherWindows());
+        SingleInstance third;
+        QVERIFY(!third.routeOrJoin(media, false, true, registry.path()));
+        QCOMPARE(third.sessionId(), initial);
+        QVERIFY(second.hasOtherMedia());
+    }
+    SingleInstance cold;
+    QVERIFY(!cold.routeOrJoin({}, false, false, registry.path()));
+    QVERIFY(!cold.sessionId().isEmpty() && cold.sessionId() != initial);
+    QVERIFY(cold.ownsDefaults());
+}
+
+void TestSingleInstance::groupedLaunchAndPreferences()
+{
+    QTemporaryDir registry;
+    SingleInstance empty;
+    QVERIFY(!empty.routeOrJoin({}, false, false, registry.path()));
+    SingleInstance playing;
+    QVERIFY(!playing.routeOrJoin({{"files", QStringList{"A.mkv"}}}, false, true, registry.path()));
+    const QStringList paths{QStringLiteral("B two.mkv"), QStringLiteral("C [clip].mkv")};
+    const QVariantMap request{{"files", paths}, {"paused", true}, {"startFrame", "19"}, {"enqueue", false}};
+    QSignalSpy onEmpty(&empty, &SingleInstance::openRequested);
+    QSignalSpy onPlaying(&playing, &SingleInstance::openRequested);
+    auto forward = [&](bool reuseBusy) {
+        std::atomic<bool> accepted{false};
+        std::unique_ptr<QThread> sender(QThread::create([&] {
+            SingleInstance launch;
+            accepted = launch.routeOrJoin(request, reuseBusy, false, registry.path());
+        }));
+        sender->start();
+        QTRY_VERIFY_WITH_TIMEOUT(sender->isFinished(), 3500);
+        QVERIFY(sender->wait(1000));
+        QVERIFY(accepted.load());
+    };
+    forward(false);
+    QCOMPARE(onEmpty.size(), 1);
+    QCOMPARE(onPlaying.size(), 0);
+    const auto received = onEmpty.takeFirst()[2].toMap();
+    QCOMPARE(received.value("files").toStringList(), paths);
+    QCOMPARE(SingleInstance::launchArguments(received),
+             QStringList({"--no-enqueue", "--paused", "--start-frame", "19", "--"}) + paths);
+    QVERIFY(empty.hasMedia()); // acceptance reserves the empty window immediately
+    QTest::qWait(2);
+    playing.activated();
+    forward(true);
+    QCOMPARE(onPlaying.size(), 1);
+    QCOMPARE(onEmpty.size(), 0);
+}
+
+void TestSingleInstance::standaloneStillCompletesWelcome()
+{
+    QTemporaryDir dir;
+    QFile obstruction(dir.filePath("not-a-directory"));
+    QVERIFY(obstruction.open(QIODevice::WriteOnly));
+    SingleInstance fallback;
+    QVERIFY(!fallback.routeOrJoin({{"files", QStringList{"movie.mkv"}}}, false, false, obstruction.fileName()));
+    QVERIFY(fallback.isPrimaryWindow());
+    QVERIFY(fallback.hasMedia());
+    QVERIFY(!fallback.sessionId().isEmpty());
+    QVERIFY(!fallback.ownsDefaults());
+    QVERIFY(fallback.hasOtherWindows()); // cannot prove installer exclusivity
+}
+
+void TestSingleInstance::playbackFlagsApplyOnlyToTheirFile()
+{
+    SingleInstance window;
+    window.preparePlayback("dir/a.mkv", {{"paused", true}});
+    QVERIFY(window.takePlaybackOptions("dir/older.mkv").isEmpty());
+    QVERIFY(window.takePlaybackOptions("dir/a.mkv").value("paused").toBool());
+    QVERIFY(window.takePlaybackOptions("dir/a.mkv").isEmpty());
+    window.preparePlayback("dir/a.mkv", {{"start", 8}});
+    window.preparePlayback("dir/b.mkv", {{"start", 19}});
+    QVERIFY(window.takePlaybackOptions("dir/a.mkv").isEmpty());
+    QCOMPARE(window.takePlaybackOptions("dir/b.mkv").value("start").toInt(), 19);
 }
 
 void TestSingleInstance::nobodyListening()
@@ -228,7 +335,10 @@ void TestSingleInstance::reentrantClose()
     const QString name = uniqueName();
     QVERIFY(server.listen(name));
     QSignalSpy spy(&server, &SingleInstance::openRequested);
+    bool readObserved = false;
+    bool deliveredAfterRead = false;
     connect(&server, &SingleInstance::openRequested, &server, [&] {
+        deliveredAfterRead = readObserved;
         server.close();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QCoreApplication::processEvents();
@@ -236,10 +346,18 @@ void TestSingleInstance::reentrantClose()
     QLocalSocket client;
     client.connectToServer(name);
     QVERIFY(client.waitForConnected(1000));
+    // Attach after Frame's socket handler. A receiver is allowed to tear
+    // down the listener, so it must run after readyRead has unwound.
+    QTRY_VERIFY(server.findChild<QLocalSocket *>() != nullptr);
+    connect(server.findChild<QLocalSocket *>(), &QLocalSocket::readyRead, &server, [&] {
+        readObserved = true;
+    });
     client.write("{}\n{}\n");
     client.flush();
     QTRY_COMPARE(spy.count(), 1);
     QTRY_VERIFY(client.state() == QLocalSocket::UnconnectedState);
+    QVERIFY(deliveredAfterRead);
+    QCOMPARE(client.readAll(), QByteArray("ok\n"));
 }
 
 // No "second listener fails" case: Windows named pipes accept several

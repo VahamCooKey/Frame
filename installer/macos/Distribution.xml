@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Frame</title>
+    <options customize="always" hostArchitectures="arm64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <choices-outline>
+        <line choice="app"/>
+        <line choice="video"/>
+        <line choice="audio"/>
+        <line choice="updatesAutomatic"/>
+        <line choice="updatesNotify"/>
+        <line choice="updatesOffline"/>
+        <line choice="updatesDaily"/>
+        <line choice="updatesWeekly"/>
+        <line choice="updatesMonthly"/>
+    </choices-outline>
+    <choice id="app" title="Frame" enabled="false" selected="true">
+        <pkg-ref id="com.vahamcookey.frame.pkg"/>
+    </choice>
+    <choice id="video" title="Use Frame for all supported video files" start_selected="true"
+            description="Open supported videos in Frame by default for the current user. macOS may ask you to confirm.">
+        <pkg-ref id="com.vahamcookey.frame.defaults.video"/>
+    </choice>
+    <choice id="audio" title="Use Frame for all supported audio files" start_selected="false"
+            description="Open supported audio files in Frame by default for the current user. macOS may ask you to confirm.">
+        <pkg-ref id="com.vahamcookey.frame.defaults.audio"/>
+    </choice>
+
+    <!-- An unchecked group leaves that preference alone. Frame supplies the first-install defaults. -->
+    <choice id="updatesAutomatic" title="Automatic updates (first-install default)" start_selected="false"
+            enabled="noAlternativesSelected('updatesNotify', 'updatesOffline')"
+            description="Download updates automatically and offer installation the next time Frame opens. Leave all update modes unchecked to keep your current setting.">
+        <pkg-ref id="com.vahamcookey.frame.updates.automatic"/>
+    </choice>
+    <choice id="updatesNotify" title="Notify about updates" start_selected="false"
+            enabled="noAlternativesSelected('updatesAutomatic', 'updatesOffline')"
+            description="Check for updates and ask before downloading. Clear the selected update mode to choose a different one.">
+        <pkg-ref id="com.vahamcookey.frame.updates.notify"/>
+    </choice>
+    <choice id="updatesOffline" title="Fully offline" start_selected="false"
+            enabled="noAlternativesSelected('updatesAutomatic', 'updatesNotify')"
+            description="Disable update checks and prevent Frame from opening network media. Clear the selected update mode to choose a different one.">
+        <pkg-ref id="com.vahamcookey.frame.updates.offline"/>
+    </choice>
+    <choice id="updatesDaily" title="Check daily (first-install default)" start_selected="false"
+            enabled="noAlternativesSelected('updatesWeekly', 'updatesMonthly')"
+            description="Check for updates once a day while using Frame if updates are enabled. Leave all check intervals unchecked to keep your current setting.">
+        <pkg-ref id="com.vahamcookey.frame.updates.daily"/>
+    </choice>
+    <choice id="updatesWeekly" title="Check weekly" start_selected="false"
+            enabled="noAlternativesSelected('updatesDaily', 'updatesMonthly')"
+            description="Check for updates once a week while using Frame if updates are enabled. Clear the selected interval to choose a different one.">
+        <pkg-ref id="com.vahamcookey.frame.updates.weekly"/>
+    </choice>
+    <choice id="updatesMonthly" title="Check monthly" start_selected="false"
+            enabled="noAlternativesSelected('updatesDaily', 'updatesWeekly')"
+            description="Check for updates once a month while using Frame if updates are enabled. Clear the selected interval to choose a different one.">
+        <pkg-ref id="com.vahamcookey.frame.updates.monthly"/>
+    </choice>
+
+    <pkg-ref id="com.vahamcookey.frame.pkg">Frame-app.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.defaults.video">Frame-video.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.defaults.audio">Frame-audio.pkg</pkg-ref>
+    <!-- A conflicting choice file must never overwrite a preference with an arbitrary winner. -->
+    <pkg-ref id="com.vahamcookey.frame.updates.automatic" active="noAlternativesSelected('updatesNotify', 'updatesOffline')">Frame-updates-automatic.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.updates.notify" active="noAlternativesSelected('updatesAutomatic', 'updatesOffline')">Frame-updates-notify.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.updates.offline" active="noAlternativesSelected('updatesAutomatic', 'updatesNotify')">Frame-updates-offline.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.updates.daily" active="noAlternativesSelected('updatesWeekly', 'updatesMonthly')">Frame-updates-daily.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.updates.weekly" active="noAlternativesSelected('updatesDaily', 'updatesMonthly')">Frame-updates-weekly.pkg</pkg-ref>
+    <pkg-ref id="com.vahamcookey.frame.updates.monthly" active="noAlternativesSelected('updatesDaily', 'updatesWeekly')">Frame-updates-monthly.pkg</pkg-ref>
+
+    <script><![CDATA[
+        function noAlternativesSelected(first, second) {
+            return !choices[first].selected && !choices[second].selected;
+        }
+    ]]></script>
+</installer-gui-script>

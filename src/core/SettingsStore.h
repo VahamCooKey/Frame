@@ -84,6 +84,7 @@ public:
     // Advanced pane "Open log folder": %APPDATA%\Frame\logs, same directory
     // main.cpp's FileLogger writes to.
     Q_INVOKABLE void openLogFolder() const;
+    Q_INVOKABLE QString logDirectory() const;
 
 signals:
     void recentFilesChanged();
@@ -100,5 +101,5 @@ private:
     // md5 of the normalized path, shared by the resume and bookmark keys.
     QString digestFor(const QString &filePath) const;
     QStringList loadRecents() const;
-    void saveRecents(const QStringList &files);
+    void updateRecents(const QString &file);
 };

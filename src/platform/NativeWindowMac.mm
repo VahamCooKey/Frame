@@ -1,5 +1,3 @@
-// macOS implementation of INativeWindow. See the header for the UNVERIFIED
-// note — this file has never been built (no Xcode toolchain available here).
 #include "NativeWindowMac.h"
 
 #include <QQuickWindow>

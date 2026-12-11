@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+volume=${3%/}
+set -- @COMMAND@
+if [ -z "$volume" ]; then
+    uid=$(/usr/bin/stat -f %u /dev/console)
+    if [ "$uid" -ne 0 ]; then
+        executable="/Applications/Frame.app/Contents/$1"
+        shift
+        exec /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "#$uid" "$executable" "$@"
+    fi
+fi
+# A managed install can run at the login screen. Apply an explicit update
+# choice to new user profiles even when there is no console user to configure.
+[ "${2:-}" = --installer-updates ] || exit 0
+directory="$volume/Library/Preferences"
+/bin/mkdir -p "$directory"
+file="$directory/com.vahamcookey.frame.updates.ini"
+previous=/dev/null
+if [ -f "$file" ]; then previous=$file; fi
+temporary=$(/usr/bin/mktemp "$directory/.frame-updates.XXXXXX")
+trap '/bin/rm -f "$temporary"' EXIT
+/usr/bin/awk -F= -v mode="$3" -v frequency="$4" '
+    /^mode=(automatic|notify|offline)$/ { oldMode = $2 }
+    /^frequency=(daily|weekly|monthly)$/ { oldFrequency = $2 }
+    END {
+        if (mode == "keep") mode = oldMode
+        if (frequency == "keep") frequency = oldFrequency
+        print "[updates]"
+        if (mode != "") print "mode=" mode
+        if (frequency != "") print "frequency=" frequency
+    }' "$previous" > "$temporary"
+/bin/chmod 0644 "$temporary"
+/bin/mv -f "$temporary" "$file"

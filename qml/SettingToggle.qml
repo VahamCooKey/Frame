@@ -3,12 +3,18 @@ import QtQuick
 Item {
     id: root
     property bool checked: false
+    property bool managed: false
     signal toggled(bool value)
     width: 38
     height: 24
     opacity: enabled ? 1 : 0.4
     activeFocusOnTab: true
-    function toggle() { if (enabled) { checked = !checked; toggled(checked) } }
+    function toggle() {
+        if (!enabled) return
+        const next = !checked
+        if (!managed) checked = next
+        toggled(next)
+    }
     Accessible.role: Accessible.CheckBox
     Accessible.name: parent && parent.parent ? parent.parent.label || "Toggle setting" : "Toggle setting"
     Accessible.checked: checked

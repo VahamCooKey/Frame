@@ -3,6 +3,8 @@
 #include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFileInfo>
+#include <QLockFile>
 #include <QSet>
 #include <QStandardPaths>
 #include <QUrl>
@@ -109,30 +111,14 @@ QVariantList SettingsStore::recentFiles() const
 
 void SettingsStore::addRecent(const QString &filePath)
 {
+    if (filePath.isEmpty()) return;
     const QString file = normalizePath(filePath);
-    if (file.isEmpty())
-        return;
-
-    // General pane "recents length" (settings/general/recentsLimit); reread
-    // on every add rather than cached, since the setting lives in the same
-    // INI this call is about to write anyway. Clamped so a bad/hand-edited
-    // value (0, negative, non-numeric -> toInt() 0) cannot empty the list.
-    const int limit = std::max(1, value(QStringLiteral("general/recentsLimit"), kMaxRecents).toInt());
-
-    QStringList files = loadRecents();
-    files.removeAll(file);
-    files.prepend(file);
-    while (files.size() > limit)
-        files.removeLast();
-    saveRecents(files);
-
-    emit recentFilesChanged();
+    if (!file.isEmpty()) updateRecents(file);
 }
 
 void SettingsStore::clearRecentFiles()
 {
-    saveRecents({});
-    emit recentFilesChanged();
+    updateRecents({});
 }
 
 double SettingsStore::resumePosition(const QString &filePath) const
@@ -282,7 +268,7 @@ const QVariantMap &SettingsStore::defaults()
     static const QVariantMap values{
         {QStringLiteral("general/resumeEnabled"), true},
         {QStringLiteral("general/folderAutoEnqueue"), true},
-        {QStringLiteral("general/singleInstance"), true},
+        {QStringLiteral("general/singleInstance"), false},
         {QStringLiteral("general/playlistRepeat"), false},
         {QStringLiteral("general/recentsLimit"), 10},
         {QStringLiteral("general/screenshotFormat"), QStringLiteral("png")},
@@ -395,13 +381,16 @@ void SettingsStore::resetAllSettings()
     settings.beginGroup(QStringLiteral("settings"));
     QSet<QString> keys;
     const QStringList storedKeys = settings.allKeys();
-    for (const QString &key : storedKeys)
+    for (const QString &key : storedKeys) {
+        // A playback reset must not opt a person back into network access.
+        if (key.startsWith(QStringLiteral("updates/"))) continue;
+        settings.remove(key);
         keys.insert(key);
+    }
     settings.endGroup();
     for (auto it = defaults().cbegin(); it != defaults().cend(); ++it)
         keys.insert(it.key());
     const bool hadShaders = !appliedShaders().isEmpty();
-    settings.remove(QStringLiteral("settings"));
     settings.remove(QStringLiteral("shaders/applied"));
     settings.sync();
 
@@ -415,14 +404,18 @@ void SettingsStore::resetAllSettings()
     emit settingsReset();
 }
 
-void SettingsStore::openLogFolder() const
+QString SettingsStore::logDirectory() const
 {
     // Same path main.cpp's FileLogger resolves: AppDataLocation's parent
     // (org == app, so AppDataLocation already ends in Frame/Frame) + /logs.
-    const QString dir = QDir::cleanPath(
+    return QDir::cleanPath(
         QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
         + QStringLiteral("/../logs"));
-    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+void SettingsStore::openLogFolder() const
+{
+    QDesktopServices::openUrl(QUrl::fromLocalFile(logDirectory()));
 }
 
 QString SettingsStore::keyFor(const QString &filePath) const
@@ -524,12 +517,29 @@ void SettingsStore::clearBookmarks(const QString &filePath)
 QStringList SettingsStore::loadRecents() const
 {
     QSettings settings = makeSettings();
+    settings.sync();
     return settings.value(QStringLiteral("files/recent")).toStringList();
 }
 
-void SettingsStore::saveRecents(const QStringList &files)
+void SettingsStore::updateRecents(const QString &file)
 {
+    // Each window uses the same INI. Protect the entire read/modify/write,
+    // including clears; QSettings alone serializes only the final write.
     QSettings settings = makeSettings();
+    if (!QDir().mkpath(QFileInfo(settings.fileName()).absolutePath())) return;
+    QLockFile lock(settings.fileName() + QStringLiteral(".recents-lock"));
+    if (!lock.tryLock(1000)) return;
+    settings.sync();
+    QStringList files;
+    if (!file.isEmpty()) {
+        files = settings.value(QStringLiteral("files/recent")).toStringList();
+        files.removeAll(file);
+        files.prepend(file);
+        const int limit = std::max(1, settings.value(QStringLiteral("settings/general/recentsLimit"), kMaxRecents).toInt());
+        if (files.size() > limit) files.resize(limit);
+    }
     settings.setValue(QStringLiteral("files/recent"), files);
     settings.sync();
+    lock.unlock();
+    emit recentFilesChanged();
 }
