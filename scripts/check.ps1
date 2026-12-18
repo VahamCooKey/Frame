@@ -58,6 +58,14 @@ if ($Fast) {
     if (-not $Run) { exit 0 }
 }
 
+# Checks never put a window or an error dialog on the desktop: Qt renders
+# offscreen from the SDK plugins (the build folder only ships qwindows.dll,
+# so offscreen alone fails), and a fatal error goes to the console instead of
+# a modal box that would stall the run.
+$env:QT_QPA_PLATFORM = "offscreen"
+$env:QT_QPA_PLATFORM_PLUGIN_PATH = "$qt\plugins\platforms"
+$env:QT_FORCE_STDERR_LOGGING = "1"
+
 # --- tests (exit 3) ---
 Write-Host "== tests =="
 $previousPath = $env:PATH
@@ -93,6 +101,8 @@ if (-not $SkipSelftest) {
 }
 
 # --- run (exit 5) ---
+# -Run is the one step meant to show the real window.
+Remove-Item Env:QT_QPA_PLATFORM, Env:QT_QPA_PLATFORM_PLUGIN_PATH, Env:QT_FORCE_STDERR_LOGGING -ErrorAction SilentlyContinue
 if ($Run) {
     $exe = Join-Path $root "build\Release\frame.exe"
     if (-not (Test-Path -LiteralPath $exe)) {

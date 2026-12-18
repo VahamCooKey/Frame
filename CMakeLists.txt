@@ -2,7 +2,7 @@
 # request it via CONTRACTS.md.
 cmake_minimum_required(VERSION 3.24)
 
-project(Frame VERSION 0.9.0 LANGUAGES CXX)
+project(Frame VERSION 0.9.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -406,6 +406,19 @@ add_executable(test_filedialogs tests/test_filedialogs.cpp)
 target_compile_definitions(test_filedialogs PRIVATE FRAME_QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml")
 target_link_libraries(test_filedialogs PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test)
 add_test(NAME test_filedialogs COMMAND test_filedialogs)
+
+add_executable(test_raisetofront tests/test_raisetofront.cpp src/platform/NativeWindowBase.cpp
+    src/platform/INativeWindow.h)
+target_include_directories(test_raisetofront PRIVATE src)
+target_link_libraries(test_raisetofront PRIVATE Qt6::Core Qt6::Gui Qt6::Quick Qt6::Test)
+add_test(NAME test_raisetofront COMMAND test_raisetofront)
+# Activation is checked on Qt's offscreen platform, never the user's desktop.
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    set_tests_properties(test_raisetofront PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::QOffscreenIntegrationPlugin>")
+else()
+    set_tests_properties(test_raisetofront PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
 
 add_executable(test_singleinstance tests/test_singleinstance.cpp src/core/SingleInstance.cpp)
 target_include_directories(test_singleinstance PRIVATE src)

@@ -328,12 +328,14 @@ int main(int argc, char *argv[])
                                        QStringLiteral("Open a separate window even when Frame is already running."));
     parser.addOption(newWindowOption);
     QStringList launchArguments = app.arguments();
+    bool embeddingLaunch = false;
 #ifdef Q_OS_WIN
     if (launchArguments.size() == 2 &&
         (launchArguments[1].compare(QStringLiteral("-Embedding"), Qt::CaseInsensitive) == 0 ||
          launchArguments[1].compare(QStringLiteral("/Embedding"), Qt::CaseInsensitive) == 0)) {
         const auto files = explorerOpenSelection();
         if (files.empty()) return 2;
+        embeddingLaunch = true;
         launchArguments[1] = QStringLiteral("--");
         for (const auto &path : files) launchArguments.append(QString::fromStdWString(path));
     }
@@ -380,7 +382,8 @@ int main(int argc, char *argv[])
         else qWarning("startup: ignoring invalid --start-frame");
     }
     if (!selftestRun && !QStandardPaths::isTestModeEnabled()) {
-        native->allowForegroundHandoff();
+        // Grant foreground rights only to the window that takes the file.
+        instance.setForegroundGrant([&native](qint64 processId) { native->allowForegroundHandoff(processId); });
         if (instance.routeOrJoin(startupRequest, settings.flag(QStringLiteral("general/singleInstance")),
                                  parser.isSet(newWindowOption)))
             return 0;
@@ -701,10 +704,18 @@ int main(int argc, char *argv[])
         QObject::connect(window, &QWindow::activeChanged, &instance, [window, &instance] {
             if (window->isActive()) instance.activated();
         });
-        deliverExternal = [window, &native](QVariantMap request) {
+        // A forward that arrives before the first show() is raised by that show.
+        const auto activateOnShow = std::make_shared<bool>(false);
+#ifdef Q_OS_WIN
+        *activateOnShow = !testProfile && !handoffFiles.isEmpty();
+#endif
+        deliverExternal = [window, &native, activateOnShow](QVariantMap request) {
             request.insert(QStringLiteral("arguments"), SingleInstance::launchArguments(request));
+            // Raise first: opening can enumerate a whole folder, and input
+            // during that time would cancel the foreground right.
+            if (window->isVisible()) native->raiseToFront("forwarded");
+            else *activateOnShow = true;
             QMetaObject::invokeMethod(window, "openExternalRequest", Q_ARG(QVariant, QVariant(request)));
-            native->raiseToFront();
         };
         for (const auto &request : std::as_const(earlyExternalOpens)) deliverExternal(request);
         earlyExternalOpens.clear();
@@ -759,7 +770,14 @@ int main(int argc, char *argv[])
         // Showing a QML ApplicationWindow during engine.load blocks this
         // thread on the first graphics setup.  Let the event loop present the
         // native frame first, then attach the deferred mpv surface.
-        QTimer::singleShot(0, window, [window] { window->show(); });
+        // A new window for an external open (Explorer, command line) is not
+        // activated by show() alone: a COM -Embedding server or a launcher
+        // that lost the foreground leaves it behind Explorer. Ask once,
+        // right after the first show, while any granted right is still fresh.
+        QTimer::singleShot(0, window, [window, &native, activateOnShow, embeddingLaunch] {
+            window->show();
+            if (*activateOnShow) native->raiseToFront(embeddingLaunch ? "embedding" : "new-window");
+        });
     }
 
     // aboutToQuit runs while the event loop is still fully alive, which is

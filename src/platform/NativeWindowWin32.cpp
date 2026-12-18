@@ -29,6 +29,7 @@
 #include <QCollator>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLocale>
 #include <QProcess>
 #include <QQuickWindow>
@@ -706,23 +707,37 @@ void NativeWindowWin32::setPlaybackActive(bool playing, bool hasVideo)
         qWarning("native: SetThreadExecutionState failed (playing=%d)", playing);
 }
 
-void NativeWindowWin32::allowForegroundHandoff()
+void NativeWindowWin32::allowForegroundHandoff(qint64 processId)
 {
     // Windows only lets the foreground process hand focus to another one.
-    AllowSetForegroundWindow(ASFW_ANY);
+    // Grant it to the receiving window only. ASFW_ANY remains for an unknown
+    // receiver: an over-broad grant (consumed by the next window to ask) is
+    // safer than opening the file behind Explorer, which is the bug it fixes.
+    const DWORD target = processId > 0 ? DWORD(processId) : ASFW_ANY;
+    const BOOL granted = AllowSetForegroundWindow(target);
+    const unsigned long error = granted ? 0 : GetLastError(); // 5: we were not foreground either
+    qInfo("foreground: handoff grant to %s %lld ok=%d err=%lu",
+          processId > 0 ? "pid" : "any", static_cast<long long>(processId), granted ? 1 : 0, error);
 }
 
-void NativeWindowWin32::raiseToFront()
+void NativeWindowWin32::raiseToFront(const char *reason)
 {
-    NativeWindowBase::raiseToFront();
-    if (!m_window)
+    if (!m_window || !m_window->isVisible()) {
+        qInfo("foreground: %s skipped, window not visible", reason);
+        return;
+    }
+    NativeWindowBase::raiseToFront(reason); // Restores from minimized first.
+    // Only the "windows" QPA hands out HWNDs; offscreen test ids are not.
+    if (QGuiApplication::platformName() != QLatin1String("windows"))
         return;
     const HWND hwnd = reinterpret_cast<HWND>(m_window->winId());
     if (!hwnd)
         return;
     if (IsIconic(hwnd))
         ShowWindow(hwnd, SW_RESTORE);
-    SetForegroundWindow(hwnd);
+    const BOOL set = SetForegroundWindow(hwnd);
+    qInfo("foreground: %s SetForegroundWindow=%d foreground=%d", reason, set ? 1 : 0,
+          GetForegroundWindow() == hwnd ? 1 : 0);
 }
 
 // A54. Explorer highlights the file itself; a folder that has gone missing
