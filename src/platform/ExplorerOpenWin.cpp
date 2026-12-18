@@ -88,6 +88,10 @@ private:
 };
 }
 
+// A COM-launched server starts without foreground rights; any right the
+// shell grants with the drop ends at the user's next input. Granting is the
+// client's job (CoAllowSetForegroundWindow), so main.cpp just activates the
+// window once, right after its first show.
 std::vector<std::wstring> explorerOpenSelection()
 {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return {};

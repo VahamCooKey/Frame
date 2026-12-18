@@ -59,8 +59,8 @@ public:
     bool animationsEnabled() const override;
     void revealInFileManager(const QString &path) override;
     void setPlaybackActive(bool playing, bool hasVideo) override;
-    void allowForegroundHandoff() override;
-    void raiseToFront() override;
+    void allowForegroundHandoff(qint64 processId) override;
+    void raiseToFront(const char *reason = "raise") override;
 
 private:
     void applyAlwaysOnTop() override;

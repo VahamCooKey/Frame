@@ -20,10 +20,21 @@
 #include <algorithm>
 #include <utility>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace {
 constexpr qint64 kMaxRequestBytes = 4 * 1024 * 1024; // Includes newline.
 constexpr int kMaxClients = 16;
 constexpr int kRequestLifetimeMs = 5000;
+// After replying, the sender hangs up once it has read the reply. Closing our
+// end first can discard the unread reply on Windows (DisconnectNamedPipe), so
+// the sender would think the window refused and open the file a second time.
+constexpr int kReplyLingerMs = 3000;
 
 struct Peer {
     QString memberId;
@@ -66,7 +77,21 @@ QList<Peer> peers(const QString &directory, const QString &exclude = {})
     return members;
 }
 
-bool forwardRequest(const QVariantMap &request, const QString &serverName, bool requireEmpty, int timeoutMs)
+qint64 serverProcessId(const QLocalSocket &socket)
+{
+#ifdef Q_OS_WIN
+    // QLocalSocket's descriptor is the named-pipe handle on Windows.
+    ULONG pid = 0;
+    if (GetNamedPipeServerProcessId(reinterpret_cast<HANDLE>(socket.socketDescriptor()), &pid))
+        return pid;
+#else
+    Q_UNUSED(socket);
+#endif
+    return 0;
+}
+
+bool forwardRequest(const QVariantMap &request, const QString &serverName, bool requireEmpty, int timeoutMs,
+                    const SingleInstance::ForegroundGrant &grant = {})
 {
     QJsonObject wire = QJsonObject::fromVariantMap(request);
     wire.insert(QStringLiteral("onlyIfEmpty"), requireEmpty);
@@ -76,6 +101,8 @@ bool forwardRequest(const QVariantMap &request, const QString &serverName, bool 
     QLocalSocket socket;
     socket.connectToServer(serverName);
     if (!socket.waitForConnected(timeoutMs)) return false;
+    // Before the write: the receiver raises itself as soon as it reads.
+    if (grant) grant(serverProcessId(socket));
     socket.write(payload);
     if (!socket.waitForBytesWritten(timeoutMs)) return false;
     QElapsedTimer clock;
@@ -209,13 +236,14 @@ bool SingleInstance::listen(const QString &serverName)
                     if ((expires > 0 && expires <= QDateTime::currentMSecsSinceEpoch())
                         || (request.value(QStringLiteral("onlyIfEmpty")).toBool() && m_hasMedia)) {
                         client->write("busy\n");
-                        client->disconnectFromServer();
+                        client->flush();
+                        deadline->start(kReplyLingerMs); // The sender hangs up after reading.
                         return;
                     }
                     if (!files.isEmpty()) setMediaOpen(true); // Reserve the window before acknowledging.
                     client->write("ok\n");
                     client->flush();
-                    client->disconnectFromServer();
+                    deadline->start(kReplyLingerMs); // The sender hangs up after reading.
                     // A receiver can close the window and drain deferred
                     // deletions. Let Qt finish dispatching the socket event first.
                     QMetaObject::invokeMethod(this, [this, files, enqueue, options = request.toVariantMap()] {
@@ -260,7 +288,7 @@ bool SingleInstance::routeOrJoin(const QVariantMap &request, bool reuseBusy, boo
         registry.unlock(); // Never wait on another GUI's socket while holding a registry lock.
         for (const Peer &peer : members) {
             if (requireEmpty && peer.hasMedia) continue;
-            if (forwardRequest(request, socketName(peer.memberId), requireEmpty, 1500)) return true;
+            if (forwardRequest(request, socketName(peer.memberId), requireEmpty, 1500, m_foregroundGrant)) return true;
         }
         if (!registry.tryLock(1500)) return false;
         members = peers(m_directory);

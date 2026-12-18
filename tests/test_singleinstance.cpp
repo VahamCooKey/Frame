@@ -3,6 +3,7 @@
 #include <QThread>
 #include <QLocalSocket>
 #include <QTemporaryDir>
+#include <QMutex>
 #include <QTimer>
 
 #include <atomic>
@@ -27,6 +28,7 @@ private slots:
     void standaloneStillCompletesWelcome();
     void groupedLaunchAndPreferences();
     void playbackFlagsApplyOnlyToTheirFile();
+    void foregroundGrantGoesToReceiver();
 };
 
 static QString uniqueName()
@@ -97,7 +99,9 @@ void TestSingleInstance::groupedLaunchAndPreferences()
         QVERIFY(accepted.load());
     };
     forward(false);
-    QCOMPARE(onEmpty.size(), 1);
+    // Delivery is queued after the acknowledgement (a707457), so the sender
+    // can finish before the signal arrives: wait for it instead of racing.
+    QTRY_COMPARE(onEmpty.size(), 1);
     QCOMPARE(onPlaying.size(), 0);
     const auto received = onEmpty.takeFirst()[2].toMap();
     QCOMPARE(received.value("files").toStringList(), paths);
@@ -107,7 +111,8 @@ void TestSingleInstance::groupedLaunchAndPreferences()
     QTest::qWait(2);
     playing.activated();
     forward(true);
-    QCOMPARE(onPlaying.size(), 1);
+    QTRY_COMPARE(onPlaying.size(), 1);
+    QTest::qWait(50); // let any stray delivery arrive before asserting none did
     QCOMPARE(onEmpty.size(), 0);
 }
 
@@ -358,6 +363,43 @@ void TestSingleInstance::reentrantClose()
     QTRY_VERIFY(client.state() == QLocalSocket::UnconnectedState);
     QVERIFY(deliveredAfterRead);
     QCOMPARE(client.readAll(), QByteArray("ok\n"));
+}
+
+// The sender hands foreground rights to the one window it forwards to, and
+// only after that window is connected. Launches that open their own window
+// (forced new, or every peer busy) grant nothing.
+void TestSingleInstance::foregroundGrantGoesToReceiver()
+{
+    QTemporaryDir registry;
+    SingleInstance playing;
+    QVERIFY(!playing.routeOrJoin({{"files", QStringList{"A.mkv"}}}, false, false, registry.path()));
+    QSignalSpy onPlaying(&playing, &SingleInstance::openRequested);
+    const QVariantMap request{{"files", QStringList{"B.mkv"}}};
+    QMutex lock;
+    QList<qint64> grants;
+    auto launch = [&](bool reuseBusy, bool forceNew) {
+        std::atomic<bool> accepted{false};
+        std::unique_ptr<QThread> sender(QThread::create([&] {
+            SingleInstance second;
+            second.setForegroundGrant([&](qint64 pid) { QMutexLocker locked(&lock); grants.append(pid); });
+            accepted = second.routeOrJoin(request, reuseBusy, forceNew, registry.path());
+        }));
+        sender->start();
+        // Spin events: the receiver lives on this thread.
+        return QTest::qWaitFor([&] { return sender->isFinished(); }, 3500) && sender->wait(1000)
+            && accepted.load();
+    };
+    QVERIFY(!launch(false, false)); // the only peer is busy: own window, no grant
+    QVERIFY(!launch(true, true));   // --new-window
+    QVERIFY(grants.isEmpty());
+    QVERIFY(launch(true, false));   // reuse the busy window
+    QTRY_COMPARE(onPlaying.size(), 1);
+    QTest::qWait(50);
+    QCOMPARE(onPlaying.size(), 1);
+    QCOMPARE(grants.size(), 1);
+#ifdef Q_OS_WIN
+    QCOMPARE(grants.first(), QCoreApplication::applicationPid()); // the pipe server
+#endif
 }
 
 // No "second listener fails" case: Windows named pipes accept several

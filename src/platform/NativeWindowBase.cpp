@@ -37,9 +37,10 @@ void NativeWindowBase::applyAlwaysOnTop()
         m_window->setFlag(Qt::WindowStaysOnTopHint, m_alwaysOnTop);
 }
 
-void NativeWindowBase::raiseToFront()
+void NativeWindowBase::raiseToFront(const char *)
 {
-    if (!m_window)
+    // A hidden window is closing (or not shown yet); never pull it back up.
+    if (!m_window || !m_window->isVisible())
         return;
     if (m_window->windowStates() & Qt::WindowMinimized)
         m_window->setWindowStates(m_window->windowStates() & ~Qt::WindowMinimized);

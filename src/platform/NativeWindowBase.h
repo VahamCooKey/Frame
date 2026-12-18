@@ -50,8 +50,8 @@ public:
 
     // Restore from minimized, raise and request activation through QWindow.
     // NativeWindowWin32 adds the Win32 foreground calls on top.
-    void allowForegroundHandoff() override {}
-    void raiseToFront() override;
+    void allowForegroundHandoff(qint64) override {}
+    void raiseToFront(const char *reason = "raise") override;
 
 protected:
     virtual void applyAlwaysOnTop();

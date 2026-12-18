@@ -4,6 +4,7 @@
 #include <QSet>
 #include <QStringList>
 #include <QVariantMap>
+#include <functional>
 #include <memory>
 
 class QLocalServer;
@@ -42,6 +43,11 @@ public:
                                  const QString &serverName = defaultServerName(), int timeoutMs = 1500);
     bool listen(const QString &serverName = defaultServerName());
     void close();
+    // Called with the receiving window's process id (0 = unknown) after a
+    // forward connects and before the request is written, so the platform
+    // can hand that process foreground rights. Must not block.
+    using ForegroundGrant = std::function<void(qint64 processId)>;
+    void setForegroundGrant(ForegroundGrant grant) { m_foregroundGrant = std::move(grant); }
 
 signals:
     void openRequested(const QStringList &files, bool enqueue, const QVariantMap &request);
@@ -60,4 +66,5 @@ private:
     qint64 m_order{0};
     QString m_launchTarget;
     QVariantMap m_launchOptions;
+    ForegroundGrant m_foregroundGrant;
 };

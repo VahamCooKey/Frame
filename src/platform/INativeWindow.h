@@ -123,11 +123,12 @@ public:
     virtual void setPlaybackActive(bool playing, bool hasVideo) = 0;
 
     // Second-launch handoff: a new Frame process forwards its file to the
-    // running one and exits. The sender calls allowForegroundHandoff()
-    // before forwarding (Windows only grants focus changes to the process
-    // the user just launched), and the receiver calls raiseToFront().
-    virtual void allowForegroundHandoff() = 0;
-    virtual void raiseToFront() = 0;
+    // running one and exits. The sender calls allowForegroundHandoff() with
+    // the receiving process (0 = unknown) before forwarding (Windows only
+    // grants focus changes to the process the user just launched), and the
+    // receiver calls raiseToFront(). <reason> names the launch path in the log.
+    virtual void allowForegroundHandoff(qint64 processId) = 0;
+    virtual void raiseToFront(const char *reason = "raise") = 0;
 
 signals:
     void alwaysOnTopChanged(bool enabled);
