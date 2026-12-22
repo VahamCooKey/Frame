@@ -194,6 +194,7 @@ Menu {
                 id: hint
 
                 text: leaf.rightText
+                topPadding: 2 // one baseline with the 13 px label
                 color: Colors.textDim
                 font.family: Fonts.ui
                 font.pixelSize: 12
@@ -488,7 +489,7 @@ Menu {
 
         // Panels. Playback info and About live in More (round 13).
         root.addSeparator(root)
-        action("script-message app-toggle-playlist", "playlist", "Playlist", false)
+        action("script-message app-toggle-playlist", "playlist-small", "Playlist", false)
         // No input.conf binding; opens About and starts the check (main.qml).
         action("script-message app-check-updates", "update", "Check for updates", true)
         action("script-message app-settings", "settings", "", false)
@@ -532,7 +533,7 @@ Menu {
     // Faster / Normal speed actions with their shortcuts.
     function addSpeedMenu(tree) {
         const sub = branchComp.createObject(root)
-        sub.title = "Speed"
+        sub.title = "Playback speed"
         sub.rowIcon = root.iconUrl("gauge")
         sub.valueKey = "Speed"
         for (let i = 0; i < root.speedPresets.length; i++) {

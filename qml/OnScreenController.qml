@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Effects
 
 FocusScope {
     id: osd
@@ -24,22 +25,28 @@ FocusScope {
     }
 
     component ControlButton: IconButton {
-        hoverColor: osd.cHover
+        hoverColor: "transparent"
+        border.width: 0
         width: osd.compact ? 34 : 42
         height: 42
         iconSize: 24
         tooltipEnabled: true
+        // Above the seek track, never on it; in theater wholly on the video,
+        // low enough to stay clear of a subtitle line.
+        tooltipGap: osd.band ? 28 : 25
         idleIconOpacity: 1.0
         activeUnderline: false
         onInteraction: if (hovered) osd.showControls()
-        // Active state (playlist shown, a popover open): a 32 px plate
-        // behind the icon; the band turns IconButton's underline off.
+        // Hover, keyboard focus and active (playlist shown, a popover open)
+        // share one 32 px plate behind the icon; the target stays 42 px.
         Rectangle {
             z: -1
             anchors.centerIn: parent
             width: 32; height: 32; radius: 6
             color: Colors.hover
-            visible: parent.active
+            visible: parent.active || parent.hovered || parent.activeFocus
+            border.width: parent.activeFocus ? 1 : 0
+            border.color: Colors.accent
         }
     }
 
@@ -83,6 +90,20 @@ FocusScope {
     // tall enough, the button row sits centred in it instead of straddling
     // the picture's bottom edge.
     property real letterbox: 0
+    function nextVideoLabel() {
+        for (let row = 0; row < Playlist.count; ++row) {
+            const entry = Playlist.entryForId(Playlist.idAt(row))
+            if (entry.queueIndex !== Player.playlistPos + 1) continue
+            // As much of the title as the bar is wide (about 6.6 px a letter).
+            // Beside the theater dock, which shows the full title, a short
+            // one keeps the tooltip off a centred subtitle.
+            const room = osd.band && osd.playlistActive ? 20
+                : Math.max(24, Math.min(90, Math.floor((osd.width - 150) / 6.6)))
+            const name = String(MediaNames.display(entry.filename, MediaNames.cleanupEnabled))
+            return "Next: " + (name.length > room ? name.slice(0, room - 1).trim() + "…" : name)
+        }
+        return "Next video"
+    }
     property bool menuOpen: false
     property bool shown: false
     property bool playlistInteracting: false
@@ -536,7 +557,7 @@ FocusScope {
             { id: "top", label: "Always on top", command: "script-message app-always-on-top", toggle: true, icon: "pin", group: "toggles" },
             // Commands that open another surface sit below a divider.
             { id: "info", label: "Playback info", command: "script-message app-playback-info", opens: true, icon: "info", group: "open" },
-            { id: "all", label: "All settings", command: "script-message app-settings", opens: true, icon: "settings", group: "open" }
+            { id: "all", label: "Settings...", command: "script-message app-settings", opens: true, icon: "settings", group: "open" }
         ]
         if (Player.chapterList.length)
             entries.splice(2, 0, { id: "chapters", label: "Chapters", command: "script-message app-chapters", submenu: true, icon: "bookmark" })
@@ -611,11 +632,16 @@ FocusScope {
     }
     Rectangle {
         anchors.fill: parent
+        // Starts above the bar, so it is already dark at the seek track.
+        anchors.topMargin: -12
         visible: !osd.band
         gradient: Gradient {
             GradientStop { position: 0.0; color: "#00000000" }
-            GradientStop { position: 0.4; color: "#8C000000" }
-            GradientStop { position: 0.75; color: "#E6000000" }
+            // The seek track sits about here; it must read over bright video.
+            GradientStop { position: 0.14; color: "#59000000" }
+            GradientStop { position: 0.27; color: "#B3000000" }
+            GradientStop { position: 0.42; color: "#C4000000" }
+            GradientStop { position: 0.78; color: "#E6000000" }
             GradientStop { position: 1.0; color: "#FF000000" }
         }
     }
@@ -639,10 +665,11 @@ FocusScope {
         objectName: "playerTimeline"
         anchors.left: parent.left
         anchors.right: parent.right
-        // Band: the track starts and ends on the outer glyphs' ink (the
-        // first glyph's ink begins 7 px inside its 42 px button).
-        anchors.leftMargin: osd.band ? osd.sideMargin + 6 : osd.sideMargin
-        anchors.rightMargin: osd.band ? osd.sideMargin + 6 : osd.sideMargin
+        // The track starts and ends on the outer glyphs' ink (the first
+        // glyph's ink begins 7 px inside its 42 px button).
+        // (Compact: 3 and 2 px inside its 34 px one.)
+        anchors.leftMargin: osd.sideMargin + (osd.compact ? 3 : 6)
+        anchors.rightMargin: osd.sideMargin + (osd.compact ? 2 : 6)
         anchors.bottom: bar.top
         anchors.bottomMargin: osd.band ? 0 : 4
         height: 24
@@ -674,7 +701,18 @@ FocusScope {
             anchors.verticalCenter: parent.verticalCenter
             height: timeline.engaged ? 5 : 3
             radius: height / 2
-            color: "#4DFFFFFF"
+            color: osd.band ? "#5CFFFFFF" : "#80FFFFFF" // 3:1 on the theater band
+
+            // Over video: a soft dark edge, so a bright picture never
+            // swallows the unplayed part or its chapter marks.
+            Rectangle {
+                z: -1
+                visible: !osd.band
+                anchors.fill: parent
+                anchors.margins: -1
+                radius: height / 2
+                color: "#99000000"
+            }
 
             Rectangle {
                 width: timeline.frac * track.width
@@ -743,8 +781,13 @@ FocusScope {
             anchors.bottom: parent.top
             anchors.bottomMargin: 10
             x: Math.max(0, Math.min(timeline.width - width, timeline.previewFrac * timeline.width - width / 2))
-            width: previewThumb.latestOk ? 180 : Math.max(84, previewTime.implicitWidth + 24)
-            height: (previewThumb.latestOk ? 101 : 0) + 32 + (chapterText.visible ? 22 : 0)
+            // The picture's space is held, as an empty tile, while a frame is
+            // on its way, so the box does not jump when it arrives.
+            readonly property bool pending: osd.previewBusy && Player.videoWidth > 0 && Player.videoHeight > 0
+            readonly property bool pictured: previewThumb.latestOk || pending
+            width: pictured ? 180 : Math.max(84, previewTime.implicitWidth + 24,
+                chapterText.visible ? Math.min(180, chapterText.implicitWidth + 24) : 0)
+            height: (pictured ? previewThumb.height + 1 : 0) + 32 + (chapterText.visible ? 22 : 0)
             radius: 6
             color: Colors.raised
             border.color: Colors.border
@@ -752,13 +795,38 @@ FocusScope {
             Image {
                 id: previewThumb
                 objectName: "timelinePreviewImage"
-                width: parent.width
-                height: latestOk ? 101 : 0
-                fillMode: Image.PreserveAspectFit
+                // Inside the 1 px border and as tall as the frame's own
+                // shape needs, so no strip shows and the rounding holds.
+                x: 1; y: 1
+                width: parent.width - 2
+                height: latestOk ? Math.min(101, Math.round(width * implicitHeight / Math.max(1, implicitWidth)))
+                        : previewBox.pending ? Math.min(101, Math.round(width * Player.videoHeight / Player.videoWidth)) : 0
+                fillMode: height < 101 ? Image.PreserveAspectCrop : Image.PreserveAspectFit
+                layer.enabled: latestOk
+                layer.effect: MultiEffect {
+                    maskEnabled: true
+                    maskSource: previewMask
+                    maskThresholdMin: 0.5
+                    maskSpreadAtMin: 1.0
+                }
                 sourceSize: Qt.size(240, 135)
                 cache: false
                 property bool latestOk: false
                 property int token: 0
+            }
+            Rectangle {
+                visible: previewBox.pictured && !previewThumb.latestOk
+                x: 1; y: 1; width: previewThumb.width; height: previewThumb.height
+                color: Colors.tile
+                topLeftRadius: 5; topRightRadius: 5
+            }
+            Item {
+                id: previewMask
+                width: previewThumb.width; height: previewThumb.height
+                visible: false
+                clip: true
+                layer.enabled: true
+                Rectangle { width: parent.width; height: parent.height + radius; radius: 5 }
             }
             Text {
                 id: previewTime
@@ -879,6 +947,8 @@ FocusScope {
                 iconSource: "qrc:/assets/icons/skip-next.svg"
                 accessibleName: "Next video"
                 shortcutCommand: "playlist-next"
+                // Read again on each hover, so a reordered queue is current.
+                tooltipHints: [{ label: hovered ? osd.nextVideoLabel() : accessibleName, command: shortcutCommand }]
                 enabled: osd.playlistRepeat || (Player.playlistPos >= 0 && Player.playlistPos < Playlist.totalCount - 1)
                 onActivated: Player.command(["playlist-next"])
             }
@@ -1001,7 +1071,7 @@ FocusScope {
                             anchors.bottomMargin: 5
                             width: 4
                             radius: 2
-                            color: "#4DFFFFFF"
+                            color: "#5CFFFFFF"
                             Rectangle {
                                 anchors.bottom: parent.bottom
                                 width: parent.width
@@ -1079,7 +1149,7 @@ FocusScope {
                         width: parent.width
                         height: 4
                         radius: 2
-                        color: "#4DFFFFFF"
+                        color: "#5CFFFFFF"
                         Rectangle {
                             width: volumeSlider.frac * parent.width
                             height: parent.height
@@ -1136,8 +1206,12 @@ FocusScope {
                 onActivated: osd.playlistRequested()
             }
             ControlButton {
-                iconSource: "qrc:/assets/icons/captions.svg"
+                // Slashed only when the file has subtitles and none is on.
+                iconSource: osd.currentSubtitleLabel === "Off" && osd.tracksOf("sub").length > 0
+                            ? "qrc:/assets/icons/captions-off.svg" : "qrc:/assets/icons/captions.svg"
                 accessibleName: "Subtitles"
+                tooltipHints: [{ label: osd.tracksOf("sub").length > 0 ? "Subtitles: " + osd.currentSubtitleLabel : "Subtitles",
+                                 command: shortcutCommand }]
                 shortcutCommand: "script-message app-subtitle-menu"
                 active: osd.hasOpenPopup() && osd.trackMenuType === "sub"
                 enabled: Player.currentFile !== ""
@@ -1155,7 +1229,7 @@ FocusScope {
             ControlButton {
                 iconSource: "qrc:/assets/icons/settings.svg"
                 iconSize: 24
-                accessibleName: "Playback settings"
+                accessibleName: "Quick settings"
                 shortcutCommand: "script-message app-playback-menu"
                 active: osd.hasOpenPopup() && ["settings", "speed", "aspect"].indexOf(osd.trackMenuType) >= 0
                 onActivated: osd.openSettingsMenu()

@@ -22,6 +22,16 @@ class ReleaseChecker final : public QObject {
     Q_PROPERTY(QString packageKey READ packageKey NOTIFY statusChanged)
     Q_PROPERTY(bool updateAvailable READ updateAvailable NOTIFY statusChanged)
     Q_PROPERTY(bool readyToInstall READ readyToInstall NOTIFY statusChanged)
+    // A newer release exists, but it has no verified package for this
+    // installation (for example an unsupported OS or CPU). Offer the
+    // releases page instead of a download that cannot happen.
+    Q_PROPERTY(bool packageUnavailable READ packageUnavailable NOTIFY statusChanged)
+    // A manual download is queued behind a check or another window's
+    // transfer; the action has been accepted and will start on its own.
+    Q_PROPERTY(bool downloadQueued READ downloadQueued NOTIFY statusChanged)
+    // The verified package could not be handed to the system installer (for
+    // example no .deb handler). Offer the download page until the next check.
+    Q_PROPERTY(bool installLaunchFailed READ installLaunchFailed NOTIFY statusChanged)
     Q_PROPERTY(bool checking READ checking NOTIFY statusChanged)
     Q_PROPERTY(bool installing READ installing NOTIFY statusChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY statusChanged)
@@ -49,6 +59,12 @@ public:
     QString packageKey() const;
     bool updateAvailable() const;
     bool readyToInstall() const;
+    bool packageUnavailable() const;
+    bool downloadQueued() const { return m_waiting == Action::Download; }
+    bool installLaunchFailed() const;
+    // Shows a reason an update action was refused before it reached this
+    // object (for example by UpdateHandoff's other-window guard).
+    void report(const QString &message) { setStatus(message); }
     bool isPortable() const { return m_env.format == QStringLiteral("win-portable"); }
     void setInstallGuard(std::function<QString()> guard) { m_installGuard = std::move(guard); }
     void setPrepareHandoff(std::function<QString()> prepare) { m_prepareHandoff = std::move(prepare); }
@@ -128,6 +144,7 @@ private:
     Job m_job = Job::Idle;
     Action m_waiting = Action::None;
     QString m_waitingAsset;
+    QString m_launchFailedKey;
     bool m_manual = false;
     bool m_installing = false;
     bool m_installCancelled = false;

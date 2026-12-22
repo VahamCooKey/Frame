@@ -50,22 +50,9 @@ SettingGroup {
         }
     }
     SettingRow {
-        visible: ReleaseChecker.mode !== "offline"
-                 && (ReleaseChecker.downloading || ReleaseChecker.readyToInstall || ReleaseChecker.updateAvailable)
-        label: ReleaseChecker.readyToInstall ? "Ready to install" : "Update download"
-        description: ReleaseChecker.downloading && ReleaseChecker.downloadProgress >= 0
-                     ? Math.floor(ReleaseChecker.downloadProgress * 100) + "% downloaded"
-                     : "Frame " + ReleaseChecker.latestVersion
-        FlatButton {
-            enabled: !ReleaseChecker.installing
-            label: ReleaseChecker.installing ? "Preparing…"
-                   : ReleaseChecker.downloading ? "Cancel download"
-                   : ReleaseChecker.readyToInstall ? "Install now" : "Download now"
-            onActivated: {
-                if (ReleaseChecker.downloading) ReleaseChecker.cancelDownload()
-                else if (ReleaseChecker.readyToInstall) root.Window.window.installFrameUpdate([])
-                else ReleaseChecker.downloadNow()
-            }
-        }
+        visible: updateAction.relevant
+        label: updateAction.heading
+        description: updateAction.detail
+        UpdateAction { id: updateAction }
     }
 }

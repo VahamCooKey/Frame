@@ -67,12 +67,14 @@ private slots:
         QTRY_COMPARE(result.count(), 1);
         QCOMPARE(launches, 1);
         QVERIFY(!result.last().at(0).toBool());
+        QVERIFY(checker.installLaunchFailed());
         QCOMPARE(UpdateHandoff::recover(bare), bare); // Installer refused the package.
 
         accept = true;
         QVERIFY(handoff->install(request, key).isEmpty());
         QTRY_COMPARE(result.count(), 2);
         QVERIFY(result.last().at(0).toBool());
+        QVERIFY(!checker.installLaunchFailed());
         QCoreApplication::setApplicationVersion("0.8.1");
         QCOMPARE(UpdateHandoff::recover(bare), bare); // The installer-launching window is still open.
         QCoreApplication::setApplicationVersion("1.0.0");
@@ -99,6 +101,28 @@ private slots:
         QCOMPARE(UpdateHandoff::recover(bare), bare);
         QCoreApplication::setApplicationVersion("1.0.0");
         QCOMPARE(UpdateHandoff::recover(bare), bare);
+    }
+
+    // The About panel shows ReleaseChecker.status, not the HUD under it, so
+    // a refusal before the checker is reached must land in that status.
+    void refusalReachesTheUpdateStatus()
+    {
+        QTemporaryDir profile;
+        QVERIFY(profile.isValid());
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, profile.path());
+        QSettings prefs(QSettings::IniFormat, QSettings::UserScope, "Frame", "Frame");
+        prefs.setValue("settings/updates/mode", "notify");
+        prefs.sync();
+        ReleaseChecker::Environment env{prefs.fileName(), profile.filePath("updates"), "mac-arm64", nullptr,
+                                        QDateTime::currentDateTimeUtc};
+        SingleInstance window;
+        QVERIFY(!window.routeOrJoin({}, false, true, profile.filePath("windows")));
+        ReleaseChecker checker("0.8.1", env);
+        checker.startSession(window.sessionId());
+        UpdateHandoff handoff(checker, window);
+        const QString problem = handoff.install({});
+        QCOMPARE(problem, QStringLiteral("The update is not ready to install."));
+        QCOMPARE(checker.status(), problem);
     }
 };
 

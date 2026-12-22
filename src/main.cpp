@@ -809,9 +809,18 @@ int main(int argc, char *argv[])
                              // The mini player remembers the normal window
                              // it came from, not its own small rectangle.
                              const QVariantMap restore = window->property("windowRestoreGeometry").toMap();
-                             if (restore.value(QStringLiteral("width")).toDouble() > 0)
+                             // A maximized or snapped window remembers the
+                             // rectangle it restores to, not the OS's one.
+                             const QRect normal = native->restoreGeometry();
+                             if (restore.value(QStringLiteral("width")).toDouble() > 0) {
                                  for (const char *key : {"x", "y", "width", "height"})
                                      geo.insert(QString::fromLatin1(key), restore.value(QString::fromLatin1(key)));
+                             } else if (normal.isValid()) {
+                                 geo.insert(QStringLiteral("x"), normal.x());
+                                 geo.insert(QStringLiteral("y"), normal.y());
+                                 geo.insert(QStringLiteral("width"), normal.width());
+                                 geo.insert(QStringLiteral("height"), normal.height());
+                             }
                              settings.setWindowGeometry(geo);
                          }
                          if (instance.ownsDefaults()) settings.setVolume(player.volume());

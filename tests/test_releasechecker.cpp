@@ -514,7 +514,11 @@ private slots:
         app.check();
         QVERIFY(app.checking());
         app.downloadNow();
+        // Accepted and queued: the UI shows "Waiting…" instead of an idle button.
+        QVERIFY(app.downloadQueued());
+        QVERIFY(!app.downloading());
         QTRY_VERIFY(app.readyToInstall());
+        QVERIFY(!app.downloadQueued());
         QCOMPARE(f.network.requests.size(), 3);
 
         int guardCalls = 0;
@@ -526,6 +530,78 @@ private slots:
         QVERIFY(app.installNow());
         QTRY_COMPARE(app.status(), QStringLiteral("Viewing started."));
         QCOMPARE(guardCalls, 3);
+    }
+
+    // A recheck of a staged release says it is ready to install (the About
+    // panel shows this status above its "Install now"). The snooze asserts
+    // document that the manual actions never read the pre-playback
+    // reminder; the About panel itself is covered by test_updateaction.
+    // A package the system installer would not open switches the action to
+    // the download page until the next manual check.
+    void recheckOfStagedReleaseSaysReadyToInstall()
+    {
+        Fixture f;
+        int opened = 0;
+        bool accept = false;
+        auto env = f.env();
+        env.launchLocalInstaller = [&](const QUrl &url) { ++opened; return accept && url.isLocalFile(); };
+        ReleaseChecker app("0.8.1", env);
+        app.configure("notify", "daily");
+        app.startSession("one");
+        ReleaseChecker next("0.8.1", env);
+        next.startSession("two");
+        f.metadata(); app.check();
+        QTRY_VERIFY(app.updateAvailable());
+        QVERIFY(!app.readyToInstall());
+        QCOMPARE(app.status(), QStringLiteral("Version 1.0.0 is available."));
+        QVERIFY(!app.packageUnavailable());
+        QCOMPARE(next.considerOffer(), QString("download"));
+        next.remindLater();
+        QCOMPARE(next.considerOffer(), QString());
+
+        f.network.responses.append({200, payload, {}, {}});
+        next.downloadNow(next.packageKey());
+        QTRY_VERIFY(next.readyToInstall());
+        QCOMPARE(next.status(), QStringLiteral("The update is ready to install."));
+        f.metadata(); next.check();
+        QTRY_VERIFY(!next.checking());
+        QVERIFY(next.readyToInstall());
+        QCOMPARE(next.status(), QStringLiteral("Version 1.0.0 is ready to install."));
+
+        QSignalSpy finished(&next, &ReleaseChecker::installFinished);
+        QVERIFY(!next.installLaunchFailed());
+        QVERIFY(next.installNow(next.packageKey()));
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.first().at(0).toBool(), false);
+        QCOMPARE(opened, 1);
+        QVERIFY(next.readyToInstall());
+        QVERIFY(next.installLaunchFailed());
+        f.metadata(); next.check();
+        QVERIFY(!next.installLaunchFailed());
+        QTRY_VERIFY(!next.checking());
+
+        accept = true;
+        QVERIFY(next.installNow(next.packageKey()));
+        QTRY_COMPARE(finished.size(), 2);
+        QCOMPARE(finished.last().at(0).toBool(), true);
+        QCOMPARE(opened, 2);
+        QVERIFY(!next.installLaunchFailed());
+    }
+
+    void newerReleaseWithoutPackageOffersReleasesPage()
+    {
+        Fixture f;
+        auto env = f.env();
+        env.format = QStringLiteral("unsupported");
+        ReleaseChecker app("0.8.1", env);
+        app.configure("automatic", "daily");
+        app.startSession("one");
+        f.metadata(); app.check();
+        QTRY_VERIFY(app.packageUnavailable());
+        QVERIFY(!app.updateAvailable());
+        QVERIFY(!app.readyToInstall());
+        QCOMPARE(app.status(), QStringLiteral("Version 1.0.0 has no verified package for this installation."));
+        QCOMPARE(f.network.requests.size(), 1);
     }
 
     void consentOfflineAndBackoff()

@@ -2,7 +2,7 @@
 # request it via CONTRACTS.md.
 cmake_minimum_required(VERSION 3.24)
 
-project(Frame VERSION 0.9.1 LANGUAGES CXX)
+project(Frame VERSION 0.9.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -166,6 +166,8 @@ qt_add_qml_module(frame
         qml/UpdatePreferences.qml
         qml/LocalPickerDialog.qml
         qml/UpdateNotice.qml
+        qml/UpdateAction.qml
+        qml/AboutUpdateSection.qml
         qml/DeferredShortcutGuide.qml
         qml/ToggleSwitch.qml
         qml/LoadingSpinner.qml
@@ -202,6 +204,7 @@ qt_add_qml_module(frame
         qml/ScreenshotToast.qml
         qml/AudioView.qml
         qml/Fonts.qml
+        qml/WindowGeometry.js
 )
 
 # --- runtime deployment into the build dir ---
@@ -242,10 +245,12 @@ qt6_add_resources(frame "ui_icons"
         assets/icons/volume.svg
         assets/icons/volume-muted.svg
         assets/icons/captions.svg
+        assets/icons/captions-off.svg
         assets/icons/minus.svg
         assets/icons/plus.svg
         assets/icons/audio.svg
         assets/icons/playlist.svg
+        assets/icons/playlist-small.svg
         assets/icons/fullscreen.svg
         assets/icons/fullscreen-exit.svg
         assets/icons/minimize.svg
@@ -420,6 +425,18 @@ else()
     set_tests_properties(test_raisetofront PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
+add_executable(test_updateaction tests/test_updateaction.cpp)
+target_compile_definitions(test_updateaction PRIVATE FRAME_QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml")
+target_link_libraries(test_updateaction PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::Test)
+add_test(NAME test_updateaction COMMAND test_updateaction)
+# Loaded into a hidden window on Qt's offscreen platform, never the desktop.
+if(TARGET Qt6::QOffscreenIntegrationPlugin)
+    set_tests_properties(test_updateaction PROPERTIES ENVIRONMENT
+        "QT_QPA_PLATFORM=offscreen;QT_QPA_PLATFORM_PLUGIN_PATH=$<TARGET_FILE_DIR:Qt6::QOffscreenIntegrationPlugin>")
+else()
+    set_tests_properties(test_updateaction PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()
+
 add_executable(test_singleinstance tests/test_singleinstance.cpp src/core/SingleInstance.cpp)
 target_include_directories(test_singleinstance PRIVATE src)
 target_link_libraries(test_singleinstance PRIVATE Qt6::Core Qt6::Network Qt6::Test)
@@ -545,6 +562,20 @@ target_link_libraries(test_render_lifetime PRIVATE Qt6::Core Qt6::Gui Qt6::Quick
 if(FRAME_ENABLE_RENDER_TESTS)
     add_test(NAME test_render_lifetime COMMAND test_render_lifetime WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
+
+# Pure window placement math (qml/WindowGeometry.js), loaded from the source
+# tree like main.qml imports it. No window is created.
+add_executable(test_windowgeometry tests/test_windowgeometry.cpp)
+target_compile_definitions(test_windowgeometry PRIVATE FRAME_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_windowgeometry PRIVATE Qt6::Core Qt6::Qml Qt6::Test)
+add_test(NAME test_windowgeometry COMMAND test_windowgeometry)
+
+# Windows custom-frame math (src/platform/WindowFrameMath.h): hit-testing and
+# the maximized placement. Header-only and platform-neutral; no window.
+add_executable(test_windowframe tests/test_windowframe.cpp)
+target_include_directories(test_windowframe PRIVATE src)
+target_link_libraries(test_windowframe PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME test_windowframe COMMAND test_windowframe)
 
 add_executable(test_startup_presentation tests/test_startup_presentation.cpp
     src/core/MpvRenderItem.cpp src/core/PlayerController.cpp src/core/ClipboardCapture.cpp src/core/TrackPreference.cpp src/core/ThumbnailGenerator.cpp)

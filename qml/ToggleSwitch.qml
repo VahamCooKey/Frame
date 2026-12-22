@@ -5,14 +5,14 @@ import QtQuick
 Rectangle {
     id: root
     property bool checked: false
-    width: 28
-    height: 16
+    width: 32
+    height: 18
     radius: height / 2
     color: checked ? Colors.accent : Colors.trackOff
     border.color: checked ? Colors.accent : Colors.trackOffBorder
     Behavior on color { ColorAnimation { duration: Native.animationsEnabled() ? 120 : 0 } }
     Rectangle {
-        width: 12; height: 12; radius: 6
+        width: 14; height: 14; radius: 7
         y: 2
         x: root.checked ? root.width - width - 2 : 2
         color: root.checked ? Colors.knobOn : Colors.knobOff

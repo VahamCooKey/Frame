@@ -186,6 +186,11 @@ QString ReleaseChecker::latestVersion() const { return m_release ? m_release->ve
 QString ReleaseChecker::packageKey() const { return m_release && m_release->asset ? assetKey(*m_release->asset) : QString(); }
 bool ReleaseChecker::updateAvailable() const { return m_release && newer(m_release->version, m_currentVersion) && m_release->asset.has_value(); }
 bool ReleaseChecker::readyToInstall() const { return updateAvailable() && staged(m_state, *m_release->asset); }
+bool ReleaseChecker::packageUnavailable() const { return m_release && newer(m_release->version, m_currentVersion) && !m_release->asset; }
+bool ReleaseChecker::installLaunchFailed() const
+{
+    return readyToInstall() && !m_launchFailedKey.isEmpty() && m_launchFailedKey == packageKey();
+}
 bool ReleaseChecker::checking() const { return m_job == Job::Metadata; }
 bool ReleaseChecker::downloading() const { return m_job == Job::Package; }
 double ReleaseChecker::downloadProgress() const { return downloading() && m_asset ? double(m_received) / double(m_asset->size) : -1; }
@@ -345,6 +350,7 @@ void ReleaseChecker::tick()
     if (!online() || m_installing || m_job != Job::Idle) return;
     if (m_localRetry <= now() && m_waiting != Action::None) {
         const Action action = std::exchange(m_waiting, Action::None);
+        emit statusChanged(); // downloadQueued / installing
         // The user consented to the package shown, not a release that a
         // concurrent metadata check may have discovered in the meantime.
         if (!updateAvailable() || assetKey(*m_release->asset) != m_waitingAsset) {
@@ -397,6 +403,8 @@ void ReleaseChecker::checkRelease(bool manual)
 {
     refresh();
     if (!online() || m_installing || m_job != Job::Idle) return;
+    // A manual check is the way back to "Install now" after a launch failure.
+    if (manual) m_launchFailedKey.clear();
     if (m_state.value("serverRetry").toInteger() > now()) {
         if (manual) setStatus(tr("GitHub asked Frame to wait before checking again."));
         schedule();
@@ -572,6 +580,7 @@ void ReleaseChecker::finishMetadata()
     if (!saved) setStatus(tr("Could not save update information."));
     else if (!newer(result->version, m_currentVersion)) setStatus(tr("You have the latest version (%1).").arg(m_currentVersion));
     else if (!result->asset) setStatus(tr("Version %1 has no verified package for this installation.").arg(result->version));
+    else if (readyToInstall()) setStatus(tr("Version %1 is ready to install.").arg(result->version));
     else setStatus(tr("Version %1 is available.").arg(result->version));
     schedule();
 }
@@ -747,6 +756,7 @@ bool ReleaseChecker::installNow(const QString &expectedPackage)
         const QUrl localPackage = QUrl::fromLocalFile(file);
         const bool opened = m_env.launchLocalInstaller ? m_env.launchLocalInstaller(localPackage)
                                                        : QDesktopServices::openUrl(localPackage);
+        m_launchFailedKey = opened ? QString() : assetKey(asset);
         finishInstall(opened ? tr("Opened the update in the system installer.")
                              : tr("Could not open the system installer. The verified package is still available."), opened);
     });

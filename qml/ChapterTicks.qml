@@ -13,13 +13,13 @@ Item {
 
             // mpv's chapter-list entries are {title, time}: position was
             // never a key, so the old binding produced NaN and no ticks.
-            readonly property real markX: Player.duration > 0
-                ? Math.min(parent.width - width,
-                           (modelData.time !== undefined ? modelData.time : 0)
-                           / Player.duration * parent.width)
-                : 0
+            readonly property real time: modelData.time !== undefined ? modelData.time : 0
+            readonly property real markX: Player.duration > 0 ? time / Player.duration * parent.width : 0
 
-            x: markX
+            // Centred on the chapter's time, like the playhead. The start of
+            // the file needs no mark.
+            x: markX - width / 2
+            visible: time > 0.5
             width: 10                       // hit target; the visual is 2px
             height: parent.height
 
@@ -28,7 +28,9 @@ Item {
                 width: 2
                 height: parent.height
                 radius: 1
-                color: tickArea.containsMouse ? "#F3F3F3" : "#A3A3A3"
+                // Dark on the played part, bright on the rest, so the marks
+                // read as one series over any picture.
+                color: tick.time <= Player.position ? "#707070" : "#F3F3F3"
             }
 
             MouseArea {
