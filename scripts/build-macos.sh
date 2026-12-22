@@ -10,7 +10,8 @@ work=$(mktemp -d /private/tmp/frame-build.XXXXXXXX)
 echo "Building in $work (retained on failure)"
 cd "$work"
 prefix="$work/toolchain"
-curl --fail --location --retry 3 https://micro.mamba.pm/api/micromamba/osx-arm64/2.10.0 -o mamba.tar.bz2
+# Name the exact build: the version-only URL moves to each conda-forge rebuild.
+curl --fail --location --retry 3 https://conda.anaconda.org/conda-forge/osx-arm64/micromamba-2.10.0-0.tar.bz2 -o mamba.tar.bz2
 echo 'acef4eaab19ec2174ad5a449e5aad981ca326270db819502ff096a92fc31caa6  mamba.tar.bz2' | shasum -a 256 -c -
 tar -xjf mamba.tar.bz2 bin/micromamba
 bin/micromamba --no-rc create -y -r "$work/mamba" -p "$prefix" -f "$support/osx-arm64.lock"
