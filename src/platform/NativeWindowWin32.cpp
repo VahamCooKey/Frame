@@ -10,6 +10,8 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
+// SHAppBarMessage: auto-hide taskbar edges for the maximized placement.
+#include <shellapi.h>
 // GET_X_LPARAM/GET_Y_LPARAM for the WM_NCHITTEST border hit-test below.
 #include <windowsx.h>
 
@@ -25,6 +27,7 @@
 #endif
 
 #include "NativeWindowWin32.h"
+#include "WindowFrameMath.h"
 
 #include <QCollator>
 #include <QDir>
@@ -32,6 +35,7 @@
 #include <QGuiApplication>
 #include <QLocale>
 #include <QProcess>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QScopedValueRollback>
 #include <QTimer>
@@ -213,6 +217,10 @@ void NativeWindowWin32::attach(QQuickWindow *window)
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
                           reinterpret_cast<LONG_PTR>(&NativeWindowWin32::staticWndProc)));
 
+    // Snap needs a sizing frame; added after the subclass is in place so
+    // WM_NCCALCSIZE already keeps the window visually frameless.
+    applyFrameStyle(true);
+
     BOOL immersiveDark = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE,
                           &immersiveDark, sizeof(immersiveDark));
@@ -228,44 +236,46 @@ void NativeWindowWin32::attach(QQuickWindow *window)
                           &disableTransitions, sizeof(disableTransitions));
 }
 
-// Native resize borders for the frameless window. Over an 8px (physical)
-// frame zone the subclassed window procedure:
-//   - answers WM_NCHITTEST with the standard edge/corner codes so the
-//     native sizing cursors show on hover, and
-//   - turns a WM_NCLBUTTONDOWN inside the zone into
-//     QWindow::startSystemResize — the same machinery the former QML edge
-//     strips used, which is proven to engage the sizing loop on this
-//     WS_POPUP window (the HT* codes alone do NOT: without WS_THICKFRAME,
-//     DefWindowProc never runs a resize loop for them).
-// No zone is claimed while fullscreen (the 1px-extended bottom row must
-// stay inert) or maximized, matching native window behavior. Everything
-// else chains to Qt's original window procedure untouched.
+// Custom frame, native window. Qt::FramelessWindowHint gives a WS_POPUP
+// window, and Windows only offers Aero Snap (drag to an edge or corner, drag
+// to the top to maximize, Snap Layouts, Win+Arrow) to windows with a sizing
+// frame. So the window carries WS_THICKFRAME|WS_CAPTION (frameStyle()) and
+// the subclassed window procedure keeps it looking frameless:
+//   - WM_NCCALCSIZE makes the whole window client area, in every state;
+//   - a maximized window is pinned to the monitor's work area (see the
+//     WM_WINDOWPOSCHANGING case for why not the usual off-screen borders);
+//   - WM_NCHITTEST answers the sizing codes over an 8px (physical) border
+//     zone, so DefWindowProc runs the native sizing loop, and HTMAXBUTTON
+//     over the caption maximize button, which is what opens the Windows 11
+//     Snap Layouts flyout on hover;
+//   - the caption drag stays in QML: QWindow::startSystemMove posts
+//     SC_MOVE|HTCAPTION, the same move loop a native caption runs, which
+//     snaps once the window has WS_THICKFRAME.
+// Fullscreen and the mini player drop the frame styles again.
 namespace {
 
-// The border hit code at a screen point, or HTCLIENT when outside the zone.
-LRESULT borderHitAt(LONG x, LONG y, const RECT &windowRect, LONG border)
-{
-    const bool nearLeft = x < windowRect.left + border;
-    const bool nearRight = x >= windowRect.right - border;
-    const bool nearTop = y < windowRect.top + border;
-    const bool nearBottom = y >= windowRect.bottom - border;
+constexpr DWORD kSnapFrameStyles = WS_THICKFRAME | WS_CAPTION;
 
-    if (nearTop && nearLeft)
-        return HTTOPLEFT;
-    if (nearTop && nearRight)
-        return HTTOPRIGHT;
-    if (nearBottom && nearLeft)
-        return HTBOTTOMLEFT;
-    if (nearBottom && nearRight)
-        return HTBOTTOMRIGHT;
-    if (nearTop)
-        return HTTOP;
-    if (nearBottom)
-        return HTBOTTOM;
-    if (nearLeft)
-        return HTLEFT;
-    if (nearRight)
-        return HTRIGHT;
+WindowFrame::Rect frameRect(const RECT &r)
+{
+    return {r.left, r.top, r.right, r.bottom};
+}
+
+LRESULT hitCode(WindowFrame::Hit hit)
+{
+    using WindowFrame::Hit;
+    switch (hit) {
+    case Hit::Left: return HTLEFT;
+    case Hit::Right: return HTRIGHT;
+    case Hit::Top: return HTTOP;
+    case Hit::Bottom: return HTBOTTOM;
+    case Hit::TopLeft: return HTTOPLEFT;
+    case Hit::TopRight: return HTTOPRIGHT;
+    case Hit::BottomLeft: return HTBOTTOMLEFT;
+    case Hit::BottomRight: return HTBOTTOMRIGHT;
+    case Hit::MaximizeButton: return HTMAXBUTTON;
+    case Hit::Client: break;
+    }
     return HTCLIENT;
 }
 
@@ -322,6 +332,92 @@ bool matchesDisplaySize(int width, int height)
     return size.matches;
 }
 
+// Edges of <monitor> with an auto-hide taskbar. Only asked when the work
+// area is the whole monitor: a visible taskbar already reduces it, and
+// SHAppBarMessage is a round trip to Explorer.
+unsigned autoHideEdges(const MONITORINFO &info)
+{
+    if (!EqualRect(&info.rcWork, &info.rcMonitor))
+        return 0;
+    struct { UINT abe; unsigned edge; } const edges[] = {
+        {ABE_LEFT, WindowFrame::EdgeLeft}, {ABE_TOP, WindowFrame::EdgeTop},
+        {ABE_RIGHT, WindowFrame::EdgeRight}, {ABE_BOTTOM, WindowFrame::EdgeBottom}};
+    unsigned found = 0;
+    for (const auto &e : edges) {
+        APPBARDATA data{};
+        data.cbSize = sizeof(data);
+        data.uEdge = e.abe;
+        data.rc = info.rcMonitor;
+        if (SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &data))
+            found |= e.edge;
+    }
+    return found;
+}
+
+// A maximized window's placement: the work area of the monitor the
+// proposed rectangle is on (WindowFrameMath.h maximizedRect).
+bool maximizedPlacement(const RECT &proposed, RECT *out)
+{
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &info))
+        return false;
+    if (!WindowFrame::isMaximizePlacement(frameRect(proposed), frameRect(info.rcWork)))
+        return false;
+    const WindowFrame::Rect r = WindowFrame::maximizedRect(
+        frameRect(info.rcMonitor), frameRect(info.rcWork), autoHideEdges(info));
+    *out = RECT{r.left, r.top, r.right, r.bottom};
+    return true;
+}
+
+// A QtQuick.Controls popup (context menu, track/chapter pickers) is open:
+// it may cover the caption, so the native maximize region must not answer
+// through it. Popups live in the window's QQuickOverlay, a child of the
+// root item that holds visible items only while one is shown.
+bool popupOpen(QQuickWindow *window)
+{
+    QQuickItem *root = window && window->contentItem() ? window->contentItem()->parentItem() : nullptr;
+    if (!root)
+        return false;
+    for (QQuickItem *layer : root->childItems()) {
+        if (!layer->inherits("QQuickOverlay") || !layer->isVisible())
+            continue;
+        for (QQuickItem *popup : layer->childItems()) {
+            if (popup->isVisible())
+                return true;
+        }
+    }
+    return false;
+}
+
+void trackNonClientLeave(HWND hwnd)
+{
+    TRACKMOUSEEVENT track{};
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_LEAVE | TME_NONCLIENT;
+    track.hwndTrack = hwnd;
+    TrackMouseEvent(&track);
+}
+
+using IsWindowArrangedFn = BOOL (WINAPI *)(HWND);
+IsWindowArrangedFn isWindowArrangedFn()
+{
+    // user32 export since Windows 10 (1903 per the review; undocumented
+    // before). Older SDK headers do not declare it. Without it a snapped
+    // window counts as a normal one: the auto-fit may resize it and quit
+    // saves the snapped rectangle, as before Snap support.
+    static const auto fn = reinterpret_cast<IsWindowArrangedFn>(reinterpret_cast<void *>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "IsWindowArranged")));
+    return fn;
+}
+
+// Snapped (arranged) but not maximized or minimized.
+bool isArranged(HWND hwnd)
+{
+    const IsWindowArrangedFn arranged = isWindowArrangedFn();
+    return hwnd && arranged && !IsZoomed(hwnd) && !IsIconic(hwnd) && arranged(hwnd);
+}
+
 } // namespace
 
 // Subclass state. One window per process (the QML main window); a static
@@ -346,96 +442,318 @@ long long NativeWindowWin32::staticWndProc(HWND__ *hwndRaw,
                                message, static_cast<WPARAM>(wParam),
                                static_cast<LPARAM>(lParam));
     };
-    const bool inFrameState = !self->m_fullscreen && !IsZoomed(hwnd);
-    if (!inFrameState)
-        return chain();
 
-    if (message == WM_WINDOWPOSCHANGING
-        && self->m_window->flags().testFlag(Qt::FramelessWindowHint)) {
+    switch (message) {
+    case WM_NCCALCSIZE:
+        // The client area is the whole window in every state: nothing of
+        // WS_THICKFRAME/WS_CAPTION is drawn. Qt skips frame margins for
+        // frameless windows, so its geometry stays the window rectangle.
+        // (wParam TRUE: rgrc[0] left as proposed; FALSE: the RECT likewise.)
+        return 0;
+    case WM_STYLECHANGING:
+        // Qt rewrites GWL_STYLE on some flag/state changes; keep the snap
+        // frame bits in step with fullscreen / mini player instead.
+        if (static_cast<int>(wParam) == GWL_STYLE) {
+            auto *styles = reinterpret_cast<STYLESTRUCT *>(lParam);
+            if (styles)
+                styles->styleNew = self->frameStyle(styles->styleNew);
+        }
+        return chain();
+    case WM_DESTROY:
+        // A close (Alt+F4, taskbar) destroys the native window before
+        // aboutToQuit saves the geometry; keep what it restores to.
+        self->m_restoreAtDestroy = self->restoreGeometryOf(hwnd);
+        self->setMaximizeButtonState({});
+        return chain();
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+    case WM_LBUTTONUP:
+        // Interrupted or finished elsewhere: no stuck caption button press.
+        self->setMaximizeButtonState({});
+        return chain();
+    case WM_ACTIVATEAPP:
+        if (!wParam)
+            self->setMaximizeButtonState({});
+        return chain();
+    default:
+        break;
+    }
+
+    if (self->m_fullscreen)
+        return chain();
+    const bool zoomed = IsZoomed(hwnd) != FALSE;
+
+    if (message == WM_WINDOWPOSCHANGING) {
         auto *position = reinterpret_cast<WINDOWPOS *>(lParam);
-        if (position) {
-            RECT current{};
-            const bool keepsSize = (position->flags & SWP_NOSIZE) != 0;
-            if (!keepsSize || GetWindowRect(hwnd, &current)) {
-                const int width = keepsSize ? current.right - current.left : position->cx;
-                const int height = keepsSize ? current.bottom - current.top : position->cy;
-                // A windowed 1080p surface can exactly match a secondary 1080p
-                // display while being dragged from a larger monitor. Drivers
-                // can classify that surface as fullscreen despite unchanged
-                // Qt/Win32 state. Apply the same +1 physical pixel guard used by
-                // explicit fullscreen before Windows commits the new bounds.
-                // Compare every monitor: the majority monitor changes mid-drag.
-                if (width > 0 && height > 0 && matchesDisplaySize(width, height)) {
-                    position->cx = width;
-                    position->cy = height + 1;
-                    position->flags &= ~SWP_NOSIZE;
-                }
+        const bool keepsSize = position && (position->flags & SWP_NOSIZE) != 0;
+        const bool keepsPos = position && (position->flags & SWP_NOMOVE) != 0;
+        RECT current{};
+        if (!position || (keepsSize && keepsPos) || !GetWindowRect(hwnd, &current))
+            return chain();
+        const int width = keepsSize ? current.right - current.left : position->cx;
+        const int height = keepsSize ? current.bottom - current.top : position->cy;
+        if (zoomed) {
+            // Maximized: the work area exactly, not Windows' default of the
+            // monitor plus off-screen sizing borders. Qt 6.8 resizes a zoomed
+            // frameless window to the work-area size itself (and measures
+            // frame margins whenever client and window sizes differ), so the
+            // usual "inset the client by the border" would fight it and
+            // clip the content. Placing the window here also covers
+            // Windows-initiated maximizes (drag to top, Win+Up, monitor and
+            // taskbar changes) and the taskbar-on-top/left case Qt misplaces.
+            const int x = keepsPos ? current.left : position->x;
+            const int y = keepsPos ? current.top : position->y;
+            const RECT proposed{x, y, x + width, y + height};
+            RECT target{};
+            if (maximizedPlacement(proposed, &target)) {
+                position->x = target.left;
+                position->y = target.top;
+                position->cx = target.right - target.left;
+                position->cy = target.bottom - target.top;
+                position->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+            }
+            return chain();
+        }
+        if (self->m_window->flags().testFlag(Qt::FramelessWindowHint)) {
+            // A windowed 1080p surface can exactly match a secondary 1080p
+            // display while being dragged from a larger monitor. Drivers
+            // can classify that surface as fullscreen despite unchanged
+            // Qt/Win32 state. Apply the same +1 physical pixel guard used by
+            // explicit fullscreen before Windows commits the new bounds.
+            // Compare every monitor: the majority monitor changes mid-drag.
+            if (width > 0 && height > 0 && matchesDisplaySize(width, height)) {
+                position->cx = width;
+                position->cy = height + 1;
+                position->flags &= ~SWP_NOSIZE;
             }
         }
         // Let Qt own geometry/DPI notification and normal move/resize behavior.
         return chain();
     }
 
-    // WM_NCHITTEST / WM_NCLBUTTONDOWN pack signed screen coordinates in
-    // lParam (negative on monitors left of / above the primary);
-    // GET_X/Y_LPARAM sign-corrects them. WM_SETCURSOR's lParam is a
-    // hit-code/message pair instead — take the live cursor position.
-    LONG x = 0;
-    LONG y = 0;
-    if (message == WM_SETCURSOR) {
-        POINT pt{};
-        if (!GetCursorPos(&pt))
+    switch (message) {
+    case WM_NCHITTEST:
+    case WM_SETCURSOR: {
+        // WM_NCHITTEST packs signed screen coordinates in lParam (negative
+        // on monitors left of / above the primary); GET_X/Y_LPARAM
+        // sign-corrects them. WM_SETCURSOR's lParam is a hit-code/message
+        // pair instead — take the live cursor position.
+        POINT pt{GET_X_LPARAM(static_cast<LPARAM>(lParam)),
+                 GET_Y_LPARAM(static_cast<LPARAM>(lParam))};
+        if (message == WM_SETCURSOR && !GetCursorPos(&pt))
             return chain();
-        x = pt.x;
-        y = pt.y;
-    } else {
-        x = GET_X_LPARAM(static_cast<LPARAM>(lParam));
-        y = GET_Y_LPARAM(static_cast<LPARAM>(lParam));
-    }
-
-    LRESULT hit = HTCLIENT;
-    if (message == WM_NCHITTEST || message == WM_NCLBUTTONDOWN
-        || message == WM_SETCURSOR) {
         RECT windowRect{};
         if (!GetWindowRect(hwnd, &windowRect))
             return chain();
-        // Screen coordinates are physical pixels; scale the frame zone.
-        const LONG border = static_cast<LONG>(
-            qRound(8.0 * self->m_window->devicePixelRatio()));
-        hit = borderHitAt(x, y, windowRect, border);
+        // Screen coordinates are physical pixels; scale the logical zones.
+        const qreal dpr = self->m_window->devicePixelRatio();
+        const auto window = frameRect(windowRect);
+        // Qt renders the whole window at this one ratio (updated on
+        // WM_DPICHANGED), so it maps QML's rectangle even across monitors.
+        const auto button = self->m_snapEnabled && !popupOpen(self->m_window)
+            ? WindowFrame::toScreen(window, self->m_maxButtonX, self->m_maxButtonY,
+                                    self->m_maxButtonWidth, self->m_maxButtonHeight, dpr)
+            : WindowFrame::Rect{};
+        const LRESULT hit = hitCode(WindowFrame::hitTest(
+            pt.x, pt.y, window, static_cast<LONG>(qRound(8.0 * dpr)), !zoomed, button));
+        if (message == WM_NCHITTEST)
+            return hit == HTCLIENT ? chain() : hit;
+        // WM_SETCURSOR: QML's cursor must not win over the sizing cursor.
+        if (const HCURSOR cursor = cursorForHit(hit)) {
+            SetCursor(cursor);
+            return TRUE;
+        }
+        return chain();
     }
-
-    switch (message) {
-    case WM_NCHITTEST:
-        if (hit == HTCLIENT)
-            break;
-        return hit;
     case WM_NCLBUTTONDOWN:
-        if (hit == HTCLIENT)
-            break;
-        // Run the system resize loop ourselves (HT* alone is cosmetic on
-        // frameless windows). Returns into Qt's event loop like the old QML
-        // strips did. startResize() is NativeWindowBase's — it just forwards
-        // to QWindow::startSystemResize().
-        self->startResize(static_cast<int>(edgesForHit(hit)));
-        return 0;
-    case WM_SETCURSOR:
-        // wParam is the window, LOWORD(lParam) the hit-test area from the
-        // message's own routing — recompute from the cursor position
-        // instead so our zone wins.
-        if (hit != HTCLIENT) {
-            const HCURSOR cursor = cursorForHit(hit);
-            if (cursor) {
-                SetCursor(cursor);
-                return TRUE;
+    case WM_NCLBUTTONDBLCLK:
+        // wParam is this window's own WM_NCHITTEST answer.
+        if (wParam == HTMAXBUTTON) {
+            // Not DefWindowProc: it would track the button and maximize
+            // natively, bypassing the QML caption (fullscreen exit, F22
+            // pre-maximize geometry). The click is reported on release; a
+            // press without a preceding hover (touch) still gets a leave.
+            trackNonClientLeave(hwnd);
+            WindowFrame::CaptionButton next = self->m_maxButton;
+            next.press();
+            self->setMaximizeButtonState(next);
+            return 0;
+        }
+        if (message == WM_NCLBUTTONDOWN
+            && !(GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
+            // No sizing frame (mini player): DefWindowProc runs no sizing
+            // loop for the border codes, so start it the Qt way.
+            const Qt::Edges edges = edgesForHit(static_cast<LRESULT>(wParam));
+            if (edges != Qt::Edges()) {
+                self->startResize(static_cast<int>(edges.toInt()));
+                return 0;
             }
         }
+        // Border codes: DefWindowProc's native sizing loop (WS_THICKFRAME),
+        // which also does the vertical-maximize snap at the screen edge.
+        break;
+    case WM_NCLBUTTONUP: {
+        // Released off the button (another frame zone) cancels the press.
+        WindowFrame::CaptionButton next = self->m_maxButton;
+        const bool click = next.release(wParam == HTMAXBUTTON);
+        self->setMaximizeButtonState(next);
+        if (wParam != HTMAXBUTTON)
+            break;
+        // Queued: the caption toggles maximize, which must not run inside
+        // this message.
+        if (click)
+            QMetaObject::invokeMethod(self, &INativeWindow::maximizeButtonClicked,
+                                      Qt::QueuedConnection);
+        return 0;
+    }
+    case WM_NCMOUSEMOVE: {
+        if (wParam == HTMAXBUTTON && !self->m_maxButton.hovered)
+            trackNonClientLeave(hwnd);
+        WindowFrame::CaptionButton next = self->m_maxButton;
+        next.move(wParam == HTMAXBUTTON);
+        self->setMaximizeButtonState(next);
+        // DefWindowProc must see it: it drives the Snap Layouts hover.
+        break;
+    }
+    case WM_NCMOUSELEAVE:
+    case WM_MOUSEMOVE:
+        self->setMaximizeButtonState({});
         break;
     default:
         break;
     }
 
     return chain();
+}
+
+void NativeWindowWin32::setMaximizeButtonState(const WindowFrame::CaptionButton &next)
+{
+    if (m_maxButton == next)
+        return;
+    m_maxButton = next;
+    emit maximizeButtonStateChanged();
+}
+
+void NativeWindowWin32::setMaximizeButtonRect(qreal x, qreal y, qreal width, qreal height)
+{
+    m_maxButtonX = x;
+    m_maxButtonY = y;
+    m_maxButtonWidth = width;
+    m_maxButtonHeight = height;
+    if (width <= 0 || height <= 0)
+        setMaximizeButtonState({});
+}
+
+unsigned long NativeWindowWin32::frameStyle(unsigned long style) const
+{
+    return (m_fullscreen || !m_snapEnabled) ? (style & ~kSnapFrameStyles)
+                                            : (style | kSnapFrameStyles);
+}
+
+HWND__ *NativeWindowWin32::liveHwnd() const
+{
+    // Only the "windows" QPA hands out HWNDs (offscreen test ids are not),
+    // and winId() would create a platform window that a close destroyed.
+    if (!m_window || !m_window->handle()
+        || QGuiApplication::platformName() != QLatin1String("windows"))
+        return nullptr;
+    return reinterpret_cast<HWND>(m_window->winId());
+}
+
+void NativeWindowWin32::applyFrameStyle(bool recomputeFrame)
+{
+    const HWND hwnd = liveHwnd();
+    if (!hwnd)
+        return;
+    const auto style = static_cast<unsigned long>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const unsigned long wanted = frameStyle(style);
+    if (wanted == style)
+        return;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(wanted));
+    // Cached frame data only refreshes on SWP_FRAMECHANGED; the client area
+    // is the whole window either way, so this never moves the content.
+    if (recomputeFrame)
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                     | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+void NativeWindowWin32::setSnapEnabled(bool enabled)
+{
+    if (m_snapEnabled == enabled)
+        return;
+    m_snapEnabled = enabled;
+    if (!enabled)
+        setMaximizeButtonState({});
+    applyFrameStyle(true);
+}
+
+void NativeWindowWin32::toggleMaximize()
+{
+    // Qt 6.8 "maximizes" a frameless window by moving it over the work area
+    // and keeps the old rectangle privately (QWindowsWindow::
+    // setWindowState_sys); Windows then neither knows it is maximized (Snap,
+    // drag-to-restore, the taskbar, GetWindowPlacement) nor can Qt restore
+    // a maximize Windows made itself (Win+Up). Use the real thing: Qt
+    // follows through WM_SIZE (SIZE_MAXIMIZED/SIZE_RESTORED), and its
+    // restore rectangle stays in the window placement.
+    const HWND hwnd = liveHwnd();
+    if (!hwnd) {
+        NativeWindowBase::toggleMaximize();
+        return;
+    }
+    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+}
+
+bool NativeWindowWin32::isMaximized() const
+{
+    // Synchronous, unlike QWindow::visibility (posted from WM_SIZE): the
+    // caption reads it right after toggleMaximize().
+    const HWND hwnd = liveHwnd();
+    return hwnd ? IsZoomed(hwnd) != FALSE : NativeWindowBase::isMaximized();
+}
+
+bool NativeWindowWin32::isSnapped() const
+{
+    return !m_fullscreen && isArranged(liveHwnd());
+}
+
+QRect NativeWindowWin32::restoreGeometry() const
+{
+    const HWND hwnd = liveHwnd();
+    if (!hwnd)
+        return m_window && !m_window->handle() ? m_restoreAtDestroy : QRect();
+    return restoreGeometryOf(hwnd);
+}
+
+QRect NativeWindowWin32::restoreGeometryOf(HWND__ *hwndRaw) const
+{
+    const HWND hwnd = static_cast<HWND>(hwndRaw);
+    // Not through liveHwnd(): at WM_DESTROY Qt may already have dropped
+    // its platform window pointer while the HWND is still valid.
+    if (!m_window || m_fullscreen || !hwnd || (!IsZoomed(hwnd) && !isArranged(hwnd)))
+        return {};
+    WINDOWPLACEMENT placement{};
+    placement.length = sizeof(placement);
+    RECT current{};
+    if (!GetWindowPlacement(hwnd, &placement) || !GetWindowRect(hwnd, &current))
+        return {};
+    // rcNormalPosition is the restore rectangle (for a snapped window, the
+    // pre-snap one) in workspace coordinates: offset by the work area.
+    RECT normal = placement.rcNormalPosition;
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(MonitorFromRect(&normal, MONITOR_DEFAULTTONEAREST), &info))
+        OffsetRect(&normal, info.rcWork.left - info.rcMonitor.left,
+                   info.rcWork.top - info.rcMonitor.top);
+    // Physical -> logical through the window's own mapping (client area =
+    // window rectangle); exact on the window's screen.
+    const qreal dpr = m_window->devicePixelRatio();
+    const QRect logical = m_window->geometry();
+    return QRect(logical.x() + qRound((normal.left - current.left) / dpr),
+                 logical.y() + qRound((normal.top - current.top) / dpr),
+                 qRound((normal.right - normal.left) / dpr),
+                 qRound((normal.bottom - normal.top) / dpr));
 }
 
 bool NativeWindowWin32::animationsEnabled() const
@@ -451,9 +769,9 @@ bool NativeWindowWin32::animationsEnabled() const
 
 void NativeWindowWin32::applyAlwaysOnTop()
 {
-    if (!m_window)
-        return;
-    const HWND hwnd = reinterpret_cast<HWND>(m_window->winId());
+    // Runs on visibility changes, including the close that destroys the
+    // native window: never recreate it from here.
+    const HWND hwnd = liveHwnd();
     if (!hwnd)
         return;
     // QWindow::setFlag can rebuild a native window. Preserve the subclass,
@@ -469,8 +787,15 @@ void NativeWindowWin32::setFullscreenWindow(bool enabled,
 {
     // Track fullscreen before any geometry work: while the 1px-extended
     // fullscreen geometry is up, WM_NCHITTEST must never claim a resize
-    // zone (see nativeEventFilter).
+    // zone (see staticWndProc).
     m_fullscreen = enabled;
+    // The taskbar only gives way to a monitor-sized window without a
+    // caption/sizing frame, and fullscreen must not snap: drop the snap
+    // frame styles for the duration (the enter path's SWP_FRAMECHANGED
+    // below applies them; the exit path refreshes the frame deferred).
+    applyFrameStyle(false);
+    if (enabled)
+        setMaximizeButtonState({});
 
     if (!m_window)
         return;
@@ -490,6 +815,14 @@ void NativeWindowWin32::setFullscreenWindow(bool enabled,
                           &corner, sizeof(corner));
 
     if (enabled) {
+        // From a native maximize: Qt 6.8 puts a zoomed frameless window back
+        // on the work area at every WM_SIZE (QWindowsWindow::handleResized),
+        // which would undo the monitor rectangle below and show the taskbar.
+        // Drop WS_MAXIMIZE without moving; the SetWindowPos below then lands
+        // as SIZE_RESTORED, as from a normal window. QML has already saved
+        // the normal rectangle and re-maximizes on exit (savedGeo.maximized).
+        if (IsZoomed(hwnd))
+            SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) & ~WS_MAXIMIZE);
         MONITORINFO monitorInfo{};
         monitorInfo.cbSize = sizeof(monitorInfo);
         const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -569,9 +902,16 @@ void NativeWindowWin32::setFullscreenWindow(bool enabled,
         m_window->setGeometry(restoreX, restoreY, restoreWidth, restoreHeight);
         // Activate after the geometry settles instead of inside the same
         // window-manager round trip.
-        QTimer::singleShot(0, m_window, [window = m_window] {
-            if (window)
-                window->requestActivate();
+        // The frame refresh for the restored snap styles waits with it,
+        // outside the click handler.
+        QTimer::singleShot(0, m_window, [window = m_window, hwnd] {
+            if (!window)
+                return;
+            if (IsWindow(hwnd))
+                SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER
+                             | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            window->requestActivate();
         });
     }
 }

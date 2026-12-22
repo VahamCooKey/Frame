@@ -1,4 +1,11 @@
-// CONTRACT v8 — owned by lead. Amend via CONTRACTS.md only.
+// CONTRACT v9 — owned by lead. Amend via CONTRACTS.md only.
+// v9: Windows Snap. The frameless window carries WS_THICKFRAME|WS_CAPTION
+//     (client area = whole window via WM_NCCALCSIZE) so Aero Snap, Snap
+//     Layouts and Win+Arrow work; INativeWindow v5's snap members are
+//     implemented here. Fullscreen and the mini player drop those styles.
+//     toggleMaximize()/isMaximized() are native (SW_MAXIMIZE / IsZoomed):
+//     Qt 6.8's frameless "maximize" only moves the window over the work
+//     area, which neither Windows nor Snap see as maximized.
 // v8: amendment A27 — cross-platform Phase 1. Base class changed from
 //     INativeWindow to NativeWindowBase, which now supplies startMove(),
 //     startResize(), toggleMaximize(), minimize(), isMaximized(),
@@ -27,6 +34,7 @@
 //     hiding the seam; no public API change).
 #pragma once
 #include "NativeWindowBase.h"
+#include "WindowFrameMath.h"
 #include <QString>
 #include <QVariantList>
 
@@ -62,16 +70,36 @@ public:
     void allowForegroundHandoff(qint64 processId) override;
     void raiseToFront(const char *reason = "raise") override;
 
+    void toggleMaximize() override;
+    bool isMaximized() const override;
+    bool isSnapped() const override;
+    void setSnapEnabled(bool enabled) override;
+    void setMaximizeButtonRect(qreal x, qreal y, qreal width, qreal height) override;
+    bool maximizeButtonHovered() const override { return m_maxButton.hovered; }
+    bool maximizeButtonPressed() const override { return m_maxButton.pressed; }
+    QRect restoreGeometry() const override;
+
 private:
     void applyAlwaysOnTop() override;
+    // GWL_STYLE with the snap frame bits (WS_THICKFRAME|WS_CAPTION) set or
+    // cleared for the current state; applyFrameStyle() writes it.
+    unsigned long frameStyle(unsigned long style) const;
+    void applyFrameStyle(bool recomputeFrame);
+    // Emits maximizeButtonStateChanged() when <next> differs.
+    void setMaximizeButtonState(const WindowFrame::CaptionButton &next);
+    // The HWND only while the platform window exists. QWindow::winId()
+    // CREATES one when there is none (after a close destroyed it), so the
+    // quit path and late QML timers must never call it directly.
+    HWND__ *liveHwnd() const;
+    QRect restoreGeometryOf(HWND__ *hwnd) const;
 
-    // Subclassed window procedure: over an 8px physical border zone it
-    // answers WM_NCHITTEST with the sizing edge/corner codes, sets the
-    // matching sizing cursor on WM_SETCURSOR, and turns WM_NCLBUTTONDOWN
-    // into the inherited startResize() (HT* codes alone are cosmetic on
-    // frameless windows). Never claims a zone while fullscreen or
-    // maximized. Installed in attach(), restored in the destructor. One
-    // subclassed window per process (the QML main window).
+    // Subclassed window procedure: makes the whole window client area
+    // (WM_NCCALCSIZE), pins a maximized window to the work area, answers
+    // WM_NCHITTEST with the sizing codes over an 8px physical border and
+    // HTMAXBUTTON over the caption maximize button, and keeps the snap frame
+    // styles in step (WM_STYLECHANGING). Never claims a border while
+    // fullscreen or maximized. Installed in attach(), restored in the
+    // destructor. One subclassed window per process (the QML main window).
     //
     // The raw fixed-width signatures mirror the Win32 WNDPROC/LRESULT types
     // (x64: WPARAM = unsigned long long, LPARAM/LRESULT = long long) so
@@ -92,4 +120,15 @@ private:
     // WM_NCHITTEST resize zones so the off-screen 1px row never becomes a
     // resize grab.
     bool m_fullscreen{false};
+    // Off while the mini player is up (setSnapEnabled).
+    bool m_snapEnabled{true};
+    // Caption maximize button, window-relative logical pixels; empty while
+    // the caption is hidden.
+    qreal m_maxButtonX{0};
+    qreal m_maxButtonY{0};
+    qreal m_maxButtonWidth{0};
+    qreal m_maxButtonHeight{0};
+    WindowFrame::CaptionButton m_maxButton;
+    // restoreGeometry() captured at WM_DESTROY for the quit-time save.
+    QRect m_restoreAtDestroy;
 };

@@ -21,6 +21,7 @@ Rectangle {
     // plate) turn the underline off.
     property bool activeUnderline: true
     property bool tooltipEnabled: false
+    property int tooltipGap: 8
     readonly property bool playerControl: true
     readonly property bool hovered: pointer.containsMouse
 
@@ -93,7 +94,7 @@ Rectangle {
                              (root.Window.window ? root.Window.window.width : 10000)
                              - root.mapToItem(null, 0, 0).x - width - 8))
         anchors.bottom: parent.top
-        anchors.bottomMargin: 8
+        anchors.bottomMargin: root.tooltipGap
         width: tipHints.width + 20
         height: Math.max(30, tipHints.height + 12)
         radius: 6
@@ -105,6 +106,8 @@ Rectangle {
             hints: root.tooltipHints
             maxWidth: (root.Window.window ? root.Window.window.width : 10000) - 36
             labelColor: Colors.text
+            plainKeys: true // as the menus show them
+            spacing: 8
         }
     }
     onHoveredChanged: if (!hovered) tip.visible = false

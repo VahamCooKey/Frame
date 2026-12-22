@@ -760,6 +760,21 @@ void TestPlaylistSession::qmlPlaylistKeyboardFilterAndDrag()
     QTest::keyClick(&window, Qt::Key_Return);
     QTRY_COMPARE(ids(player), original);
     QTRY_COMPARE(window.activeFocusItem()->property("entryId").toString(), original.at(0));
+    // The last row removes the other videos: one press only asks, and closing
+    // the menu forgets the question.
+    for (int round = 0; round < 2; ++round) {
+        QTest::keyClick(&window, Qt::Key_Menu);
+        QTRY_VERIFY(options->isVisible());
+        QTest::qWait(20);
+        QTest::keyClick(&window, Qt::Key_Up);
+        QTest::keyClick(&window, Qt::Key_Return);
+        QTest::qWait(30);
+        QVERIFY(options->isVisible());
+        QCOMPARE(ids(player), original);
+        QTest::keyClick(&window, Qt::Key_Escape);
+        QTRY_VERIFY(!options->isVisible());
+    }
+    QTRY_COMPARE(window.activeFocusItem()->property("entryId").toString(), original.at(0));
     QTest::keyClick(&window, Qt::Key_Menu);
     QTRY_VERIFY(options->isVisible());
     QTest::keyClick(&window, Qt::Key_Down);
@@ -782,6 +797,80 @@ void TestPlaylistSession::qmlPlaylistKeyboardFilterAndDrag()
     QTest::mouseRelease(&window, Qt::LeftButton, Qt::NoModifier, end);
     QTRY_COMPARE(ids(player), (QStringList{original.at(1), original.at(2), original.at(0)}));
     QVERIFY(player.currentFile().isEmpty()); // Drag never activates a card.
+
+    // Scroll so cards enter the reuse pool, then close and reopen: every card
+    // must show the entry of its own row, not the one it had before.
+    player.playlistAppendFiles({sample(), sample(), sample(), sample(), sample(), sample(), sample()}, false);
+    QTRY_COMPARE(session.rowCount(), 10);
+    auto *shelf = drawer->findChild<QQuickItem *>("playlistShelf");
+    QVERIFY(shelf);
+    for (const int row : {9, 0, 6}) {
+        QVERIFY(QMetaObject::invokeMethod(drawer, "focusCard", Q_ARG(QVariant, row)));
+        QTest::qWait(30);
+    }
+    drawer->setProperty("shown", false);
+    QTRY_VERIFY(!drawer->isVisible());
+    drawer->setProperty("shown", true);
+    QTRY_VERIFY(shelf->property("count").toInt() == 10);
+    QTest::qWait(50);
+    int cards = 0;
+    for (int row = 0; row < 10; ++row) {
+        QQuickItem *card = nullptr;
+        QVERIFY(QMetaObject::invokeMethod(shelf, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, card), Q_ARG(int, row)));
+        if (!card) continue;
+        ++cards;
+        QCOMPARE(card->property("entryId").toString(), session.idAt(row));
+    }
+    QVERIFY(cards > 0);
+    QVERIFY(QMetaObject::invokeMethod(drawer, "focusCard", Q_ARG(QVariant, 0)));
+    QTest::keyClick(&window, Qt::Key_Menu);
+    QTRY_VERIFY(options->isVisible());
+    QTest::qWait(20);
+    QTest::keyClick(&window, Qt::Key_Up);
+    const int queued = session.rowCount();
+    QTest::keyClick(&window, Qt::Key_Return);
+    QTest::keyClick(&window, Qt::Key_Return); // too soon to be an answer
+    QTest::qWait(30);
+    QVERIFY(options->isVisible());
+    QCOMPARE(session.rowCount(), queued);
+    QTest::qWait(600);
+    QTest::keyClick(&window, Qt::Key_Return);
+    QTRY_VERIFY(!options->isVisible());
+    QTRY_VERIFY(session.rowCount() <= 1);
+    player.playlistAppendFiles({sample(), sample(), sample(), sample(), sample(), sample(), sample()}, false);
+    QTRY_VERIFY(session.rowCount() >= 7);
+    drawer->setParentItem(nullptr);
+
+    // Placed as main.qml places it: the shelf asks for fittedHeight, the dock
+    // takes the whole column. Switching must give the list the new height.
+    QQmlComponent placed(&engine);
+    placed.setData("import QtQuick\nItem { id: win; width: 1152; height: 700; property bool theater: false\n"
+                   " property alias drawer: d\n"
+                   " PlaylistDrawer { id: d; sidebar: win.theater; shown: true; maxHeight: 224\n"
+                   "  width: win.theater ? 300 : 1096; height: win.theater ? win.height : Math.min(224, fittedHeight) } }",
+                   QUrl::fromLocalFile(directory.filePath("Placed.qml")));
+    QScopedPointer<QObject> frame(placed.create());
+    QVERIFY2(frame, qPrintable(placed.errorString()));
+    auto *frameItem = qobject_cast<QQuickItem *>(frame.data());
+    frameItem->setParentItem(window.contentItem());
+    auto *dock = frame->property("drawer").value<QQuickItem *>();
+    QVERIFY(dock);
+    auto *dockList = dock->findChild<QQuickItem *>("playlistShelf");
+    QVERIFY(dockList);
+    for (int round = 0; round < 2; ++round) {
+        frame->setProperty("theater", false);
+        QTest::qWait(30);
+        const qreal shelf = dockList->height();
+        QVERIFY(dock->height() <= 224 && shelf > 60);
+        frame->setProperty("theater", true);
+        QTest::qWait(30);
+        QVERIFY2(dockList->height() > 500, qPrintable(QString::number(dockList->height())));
+        if (round == 0) {
+            player.playlistClear();
+            QTRY_VERIFY(session.rowCount() <= 1);
+        }
+    }
+    frameItem->setParentItem(nullptr);
     drawer->setParentItem(nullptr);
 }
 

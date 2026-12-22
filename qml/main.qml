@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Window
 import Frame.Media 1.0
+import "WindowGeometry.js" as WindowGeometry
 
 Window {
     id: root
@@ -12,8 +13,10 @@ Window {
     // flows through the subclassed WndProc to Qt's handler during the
     // system resize loop.
     // The mini player is smaller than any normal window may be.
-    minimumWidth: miniPlayer ? 240 : 480
-    minimumHeight: miniPlayer ? 135 : 360
+    readonly property int normalMinimumWidth: 480
+    readonly property int normalMinimumHeight: 360
+    minimumWidth: miniPlayer ? 240 : normalMinimumWidth
+    minimumHeight: miniPlayer ? 135 : normalMinimumHeight
     // main.cpp shows the native window on the first event-loop turn.  This
     // avoids blocking QML component construction on a cold graphics driver.
     visible: false
@@ -80,6 +83,9 @@ Window {
     property int aspectIdx: Preferences.defaultAspectIndex
     function setAspect(index) {
         root.aspectIdx = ((index % 4) + 4) % 4
+        // The size change this causes is the user's choice, not a
+        // transient report to re-fit the window to.
+        root.cancelRefit()
         Player.command(["set", "video-aspect-override", root.aspectValues[root.aspectIdx]])
         root.showHud(root.aspectIdx === 0 ? "Aspect: original"
                                           : "Aspect: " + root.aspectValues[root.aspectIdx])
@@ -325,12 +331,10 @@ Window {
         // Set the outer rectangle first, then switch the video anchors in
         // this same event turn.  Qt presents only the final arrangement, so
         // the video stays anchored rather than visibly jumping up and down.
-        root.x = root.theaterBaseX
-        root.y = root.theaterBaseY - titleBar.height
-        root.width = root.theaterBaseW
-        root.height = root.theaterWindowHeight()
+        root.theaterEchoX = []
+        root.theaterEchoY = []
+        root.placeTheaterWindow(root.windowWorkArea())
         root.theaterMode = true
-        root.applyTheaterPlaylistSize()
         osd.pinned = true
         osd.showControls()
         theaterSettleTimer.restart()
@@ -342,6 +346,8 @@ Window {
 
         root.theaterTransitioning = true
         playlistDrawer.shown = false
+        root.theaterEchoX = []
+        root.theaterEchoY = []
         root.x = root.theaterBaseX
         root.y = root.theaterBaseY
         root.width = root.theaterBaseW
@@ -352,26 +358,34 @@ Window {
         // Chrome must not linger after leaving theater: hide the playbar so
         // the video is fully clean until the user moves the mouse or clicks.
         osd.hideNow()
+        // A file opened in theater was never fitted; the restored rectangle
+        // belongs to the previous video.
+        root.fitWindowToVideo()
     }
 
-    // F28: programmatic x/y assignments echo back through the native window
-    // (WM_WINDOWPOSCHANGED) one or two event turns LATER — after
-    // theaterTransitioning was already cleared synchronously. The base
-    // trackers then store the THEATER rectangle as the new base and every
-    // toggle creeps the window up by the titlebar height. Keep the guards up
-    // until the echo has settled; a user drag within those 60 ms is simply
-    // not tracked (immeasurable).
+    // Drawer/size-change guard across the enter/leave rearrangement. The
+    // base trackers no longer depend on it (see theaterEchoX below).
     Timer {
         id: theaterSettleTimer
         interval: 60
         onTriggered: root.theaterTransitioning = false
     }
+    // F28: programmatic x/y assignments echo back through the native window
+    // (WM_WINDOWPOSCHANGED) one or two event turns LATER. Each theater
+    // placement records the values it assigns; onXChanged/onYChanged drop
+    // those echoes and track every other move as a genuine drag, whenever
+    // it arrives (WindowGeometry.expectEcho / consumeEcho).
+    property var theaterEchoX: []
+    property var theaterEchoY: []
 
     // Mini player: a small always-on-top window pinned to a corner of the
     // screen the window is on. Leaving it restores the previous rectangle,
     // maximized state and always-on-top setting. Dragging it away from its
     // corner is allowed; the corner check marks then clear.
     property bool miniPlayer: false
+    // Dragged into a screen corner it must stay a mini player, not snap to
+    // a quarter of the screen (Windows).
+    onMiniPlayerChanged: Native.setSnapEnabled(!miniPlayer)
     property string miniCorner: ""
     property var miniRestore: null
     property bool miniWasMaximized: false
@@ -455,7 +469,13 @@ Window {
     function leaveMiniPlayer() {
         if (!root.miniPlayer)
             return
+        // Revalidate against the screens as they are now: the monitor the
+        // window came from may have been unplugged or rearranged meanwhile.
         const r = root.miniRestore
+            ? Object.assign({}, root.miniRestore, WindowGeometry.placeOnArea(root.miniRestore,
+                  Native.screenWorkArea(Math.round(root.miniRestore.x + root.miniRestore.width / 2),
+                                        Math.round(root.miniRestore.y + root.miniRestore.height / 2))))
+            : null
         root.miniPlayer = false
         root.miniCorner = ""
         root.miniRestore = null
@@ -505,63 +525,87 @@ Window {
         h = Math.max(root.minimumHeight, Math.round(h * fit))
         root.width = w
         root.height = h
-        root.x = Math.max(area.x, Math.min(Math.round(cx - w / 2), area.x + area.width - w))
-        root.y = Math.max(area.y, Math.min(Math.round(cy - h / 2), area.y + area.height - h))
+        const pos = WindowGeometry.clampPosition(Math.round(cx - w / 2), Math.round(cy - h / 2), w, h, area)
+        root.x = pos.x
+        root.y = pos.y
+        // An explicit size wins over a fit still pending for this file.
+        root.perFileFitted = true
+        root.cancelRefit()
         root.showHud(fit < 1 ? "Window: fit to screen" : "Window: " + Math.round(scale * 100) + "%")
     }
 
-    // Theater window height: the video column at the clip's own aspect
-    // ratio for the column width, plus the caption and the 72 px band, so
-    // a 1.9:1 or 2.39:1 clip gets no black bars above and below. Before the
-    // video size is known it keeps the windowed height.
-    function theaterWindowHeight() {
-        const vw = Player.videoWidth, vh = Player.videoHeight
-        const columnH = vw > 0 && vh > 0 ? Math.round(root.theaterBaseW * vh / vw)
-                                         : root.theaterBaseH + root.theaterChromeH - titleBar.height - 72
-        return Math.min(root.Screen.desktopAvailableHeight, columnH + titleBar.height + 72)
+    // Theater window size: the video column at the clip's own aspect ratio,
+    // plus the dock, the caption and the 72 px band, so no clip gets black
+    // bars. Before the video size is known it keeps the windowed height.
+    // `area` is the work area of the screen the window is on (not the
+    // virtual desktop, whose size has no origin and spans every monitor).
+    function theaterWindowSize(area) {
+        const dockW = playlistDrawer.shown ? root.theaterPlaylistWidth : 0
+        if (Player.videoWidth > 0 && Player.videoHeight > 0)
+            return WindowGeometry.theaterSize(root.theaterBaseW, dockW, titleBar.height + 72,
+                Player.videoWidth, Player.videoHeight, area, root.minimumWidth)
+        return { width: Math.min(area.width, root.theaterBaseW + dockW),
+                 height: Math.min(area.height, root.theaterBaseH + root.theaterChromeH) }
     }
 
     function updateTheaterWindow() {
-        if (!root.theaterMode || root.isFullscreen)
-            return
-        // Keep the video origin while reserving the chrome below it.
-        root.x = root.theaterBaseX
-        root.y = root.theaterBaseY - titleBar.height
-        root.height = root.theaterWindowHeight()
         root.applyTheaterPlaylistSize()
     }
 
     // All shelf open/close paths share the theater geometry calculation.
     function applyTheaterPlaylistSize() {
         if (!root.theaterLayout) return
-        root.width = Math.min(root.Screen.desktopAvailableWidth,
-            root.theaterBaseW + (playlistDrawer.shown ? root.theaterPlaylistWidth : 0))
-        root.height = Math.min(root.Screen.desktopAvailableHeight,
-            root.theaterWindowHeight())
-        const maxX = root.Screen.desktopAvailableWidth - root.width
-        if (maxX >= 0 && root.x > maxX) root.x = maxX
-        const maxY = root.Screen.desktopAvailableHeight - root.height
-        if (maxY >= 0 && root.y > maxY) root.y = maxY
+        root.placeTheaterWindow(root.windowWorkArea())
+    }
+
+    // The theater rectangle from the base: the video keeps its origin, the
+    // caption goes above it (never above the work area), the shelf widens
+    // it, and the whole thing stays on the screen. Computed first and
+    // assigned once per axis, so each axis echoes exactly one known value.
+    function placeTheaterWindow(area) {
+        const size = root.theaterWindowSize(area)
+        const w = size.width, h = size.height
+        const pos = WindowGeometry.clampPosition(root.theaterBaseX,
+            WindowGeometry.theaterTop(root.theaterBaseY, titleBar.height, area), w, h, area)
+        WindowGeometry.expectEcho(root.theaterEchoX, pos.x)
+        WindowGeometry.expectEcho(root.theaterEchoY, pos.y)
+        root.x = pos.x
+        root.y = pos.y
+        root.width = w
+        root.height = h
     }
 
     // The base rectangle is captured once on entering theater mode; keep it
     // current as the user drags the enlarged window, or any later re-apply
     // of the theater rectangle (updateTheaterWindow) would teleport the
-    // window back to where theater was entered.
+    // window back to where theater was entered. The base is the NORMAL
+    // window's top: storing the theater top here instead raised the window
+    // by the caption height on every re-apply and on leaving theater.
     onXChanged: {
-        if (root.theaterMode && !root.theaterTransitioning && !root.isFullscreen)
+        if (root.theaterMode && !root.isFullscreen && !WindowGeometry.consumeEcho(root.theaterEchoX, x))
             root.theaterBaseX = x
         if (root.miniPlayer && !root.miniPlacing)
             root.miniCorner = ""
+        normalGeoTimer.restart()
     }
     onYChanged: {
-        if (root.theaterMode && !root.theaterTransitioning && !root.isFullscreen)
-            root.theaterBaseY = y
+        if (root.theaterMode && !root.isFullscreen && !WindowGeometry.consumeEcho(root.theaterEchoY, y))
+            root.theaterBaseY = WindowGeometry.theaterBaseY(y, titleBar.height)
         if (root.miniPlayer && !root.miniPlacing)
             root.miniCorner = ""
+        normalGeoTimer.restart()
     }
+    onWidthChanged: normalGeoTimer.restart()
+    onHeightChanged: normalGeoTimer.restart()
 
     readonly property bool nativeTitleBar: Qt.platform.os === "osx"
+    // An in-window dialog or panel above the caption (z > 10). TitleBar then
+    // withdraws the native maximize hit region (Snap Layouts), which would
+    // otherwise take clicks through the overlay. QtQuick.Controls popups
+    // (context menu, track pickers) are checked natively.
+    readonly property bool captionCovered: settingsDialog.active || goToDialog.active
+        || playbackInfo.active || openUrlDialog.active || shortcutGuide.active
+        || root.offerKind !== "" || root.waitingForInstaller || root.localPickerPurpose !== ""
     readonly property var baseFlags: nativeTitleBar ? Qt.Window
         : Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.FramelessWindowHint
     readonly property bool isFullscreen: nativeTitleBar ? visibility === Window.FullScreen : savedGeo !== null
@@ -596,18 +640,17 @@ Window {
             // clock so a restored drawer is not instantly auto-collapsed.
             Native.setFullscreenWindow(false, restore.x, restore.y,
                                        restore.width, restore.height)
-            // Fullscreen sets the native rectangle directly, which leaves
-            // Qt's maximized state out of step with the real size: Restore
-            // then re-maximized instead of restoring. Come back to the
-            // normal rectangle and maximize again through Qt.
+            // Fullscreen leaves the maximized state (NativeWindowWin32 drops
+            // it so Qt cannot pull the window back to the work area). Come
+            // back to the normal rectangle and maximize again natively.
             if (restore.maximized)
                 Qt.callLater(() => { if (!Native.isMaximized()) root.toggleMaximized() })
         } else {
             // From a maximized window, remember the normal rectangle and
             // the maximized flag rather than the maximized rectangle.
             const wasMaximized = Native.isMaximized()
-            const normal = wasMaximized && root.preMaxGeo ? root.preMaxGeo
-                : { x: x, y: y, width: width, height: height }
+            const restoreTo = wasMaximized ? root.maximizedNormalRect() : null
+            const normal = restoreTo ? restoreTo : { x: x, y: y, width: width, height: height }
             savedGeo = {
                 x: normal.x, y: normal.y, width: normal.width, height: normal.height,
                 maximized: wasMaximized,
@@ -637,18 +680,21 @@ Window {
                 Native.startMove()
                 return
             }
-            const restore = root.savedGeo
             const screenX = root.x + winX
             const screenY = root.y + winY
+            // Clamp on the screen under the cursor; the virtual desktop size
+            // has no origin, so a monitor left of / above the primary used to
+            // throw the window back onto the primary.
+            const area = Native.screenWorkArea(Math.round(screenX), Math.round(screenY))
+            const restore = root.withPendingFit(root.savedGeo, area)
             // Keep the cursor at the same fractional position along the
             // caption and the same pixel offset below the window's top edge.
-            let nx = Math.round(screenX - winX * restore.width / Math.max(1, root.width))
-            let ny = Math.round(screenY - winY)
             // Keep the titlebar reachable: caption visible, most of the
             // window allowed off any one edge (like native windows).
-            const margin = 40
-            nx = Math.max(-(restore.width - 2 * margin), Math.min(nx, root.Screen.desktopAvailableWidth - margin))
-            ny = Math.max(0, Math.min(ny, root.Screen.desktopAvailableHeight - margin))
+            const pos = WindowGeometry.keepCaptionReachable(
+                Math.round(screenX - winX * restore.width / Math.max(1, root.width)),
+                Math.round(screenY - winY), restore.width, area, 40)
+            const nx = pos.x, ny = pos.y
             root.savedGeo = null
             root.lastFullscreenExitMs = Date.now()
             playlistDrawer.shown = restore.drawerShown
@@ -661,20 +707,23 @@ Window {
         }
         if (Native.isMaximized()) {
             // Windows caption-drag behavior: drop out of maximized, then
-            // re-anchor so the grab point stays under the cursor.
+            // re-anchor so the grab point stays under the cursor. Read the
+            // maximized geometry before toggling: the visibility change
+            // clears preMaxGeo and moves the window.
+            const premax = root.maximizedNormalRect()
+            const maxW = root.width
+            const screenX = root.x + winX
+            const screenY = root.y + winY
+            const area = Native.screenWorkArea(Math.round(screenX), Math.round(screenY))
+            const g = premax ? root.withPendingFit(premax, area) : null
             Native.toggleMaximize()
-            if (root.preMaxGeo) {
-                const g = root.preMaxGeo
+            if (g) {
                 root.preMaxGeo = null
-                const screenX = root.x + winX
-                const screenY = root.y + winY
-                let nx = Math.round(screenX - winX * g.width / Math.max(1, root.width))
-                let ny = Math.round(screenY - winY)
-                const margin = 40
-                nx = Math.max(-(g.width - 2 * margin), Math.min(nx, root.Screen.desktopAvailableWidth - margin))
-                ny = Math.max(0, Math.min(ny, root.Screen.desktopAvailableHeight - margin))
-                root.x = nx
-                root.y = ny
+                const pos = WindowGeometry.keepCaptionReachable(
+                    Math.round(screenX - winX * g.width / Math.max(1, maxW)),
+                    Math.round(screenY - winY), g.width, area, 40)
+                root.x = pos.x
+                root.y = pos.y
                 root.width = g.width
                 root.height = g.height
             }
@@ -684,10 +733,34 @@ Window {
         Native.startMove()
     }
 
+    // A drag-out restores a rectangle the user then carries away: fold a
+    // fit still pending for this file into its size now, instead of
+    // resizing the window under the cursor once the move loop is running.
+    // Back into theater the rectangle is the theater one: the fit keeps
+    // waiting for leaveTheater().
+    function withPendingFit(rect, area) {
+        if (root.perFileFitted || root.theaterMode || Player.videoWidth <= 0 || Player.videoHeight <= 0)
+            return rect
+        pendingFitTimer.stop()
+        const size = WindowGeometry.fitSize(Player.videoWidth, Player.videoHeight, area,
+                                            root.normalMinimumWidth, root.normalMinimumHeight)
+        root.noteFit(Player.videoWidth, Player.videoHeight, size)
+        return Object.assign({}, rect, { width: size.width, height: size.height })
+    }
+
     // Maximize toggle from the caption (button / double-click). The saved
     // rectangle lets captionDrag re-anchor a drag-out of maximized even when
     // Qt's own restored geometry is not yet propagated in the same turn.
     property var preMaxGeo: null
+    // The rectangle a maximized window restores to: the native placement
+    // first, which also covers a maximize by Win+Up or a drag to the top
+    // (those never pass through toggleMaximized()), else preMaxGeo.
+    function maximizedNormalRect() {
+        const r = Native.restoreGeometry()
+        if (r && r.width > 0 && r.height > 0)
+            return { x: r.x, y: r.y, width: r.width, height: r.height }
+        return root.preMaxGeo
+    }
     function toggleMaximized() {
         if (Native.isMaximized()) {
             root.preMaxGeo = null
@@ -698,48 +771,165 @@ Window {
     }
 
     // F2 window auto-fit: on a fresh file, resize the windowed player to the
-    // video's display size (mpv dwidth/dheight), capped at 0.9x of the
-    // desktop's available area, upscaled only to meet the
-    // window minimums, and re-clamped fully on-screen. Skipped for
-    // audio-only files (0x0), fullscreen, theater and maximized windows.
-    // Display dimensions arrive asynchronously, so the observed
-    // property change is the trigger (Connections below); perFileFitted
-    // keeps it to one attempt per file and is reset in onFileLoaded.
-    function fittedVideoSize(videoWidth, videoHeight, availableWidth, availableHeight) {
-        // Apply one scale to both axes. Independent minimum clamps add
-        // letterboxing to small, portrait and ultrawide videos.
-        const minimumScale = Math.max(root.minimumWidth / videoWidth,
-                                      root.minimumHeight / videoHeight)
-        const scale = Math.min(Math.max(1.0, minimumScale),
-                               0.9 * availableWidth / videoWidth,
-                               0.9 * availableHeight / videoHeight)
-        return Qt.size(Math.max(root.minimumWidth, Math.round(videoWidth * scale)),
-                       Math.max(root.minimumHeight, Math.round(videoHeight * scale)))
+    // video's display size (mpv dwidth/dheight), capped at 0.9x of the work
+    // area of the screen the window is on, upscaled only to meet the window
+    // minimums, and re-clamped fully onto that screen. Skipped for
+    // audio-only files (0x0). Fullscreen and the mini player keep their
+    // shape, but the rectangle they restore takes the new video's size; in
+    // theater, maximized and macOS native fullscreen the fit stays pending
+    // and runs on leaving that state. Before, a clip opened in any of those
+    // states came back in the PREVIOUS clip's window (a 4K clip in a
+    // 705x1253 portrait window). Display dimensions arrive asynchronously,
+    // so the observed property change is the trigger (Connections below);
+    // perFileFitted keeps it to one fit per file and is reset in onFileLoaded.
+    function fittedRect(rect, videoWidth, videoHeight, area) {
+        if (!area)
+            area = Native.screenWorkArea(Math.round(rect.x + rect.width / 2),
+                                         Math.round(rect.y + rect.height / 2))
+        const size = WindowGeometry.fitSize(videoWidth, videoHeight, area,
+                                            root.normalMinimumWidth, root.normalMinimumHeight)
+        const pos = WindowGeometry.clampPosition(rect.x, rect.y, size.width, size.height, area)
+        return { x: pos.x, y: pos.y, width: size.width, height: size.height }
     }
+
+    // This file's last fit {videoWidth, videoHeight, width, height} and its
+    // re-fit deadline, anchored at the FIRST fit so re-fits never extend it.
+    property var lastFit: null
+    property real refitDeadlineMs: 0
+    readonly property int refitGraceMs: 5000
+    function noteFit(videoWidth, videoHeight, rect) {
+        root.perFileFitted = true
+        if (root.refitDeadlineMs === 0)
+            root.refitDeadlineMs = Date.now() + root.refitGraceMs
+        root.lastFit = { videoWidth: videoWidth, videoHeight: videoHeight,
+                         width: rect.width, height: rect.height }
+    }
+    // An explicit size or aspect choice ends the early re-fit for the file.
+    function cancelRefit() {
+        root.lastFit = null
+    }
+    // The video size the mini player was last placed for this file.
+    property string miniPlacedFor: ""
 
     function fitWindowToVideo() {
         if (root.perFileFitted)
             return
-        if (Player.videoWidth <= 0 || Player.videoHeight <= 0)
+        const vw = Player.videoWidth, vh = Player.videoHeight
+        if (vw <= 0 || vh <= 0)
             return
         if (root.miniPlayer) {
             // A new file keeps the mini player; only its aspect follows.
-            root.placeMiniPlayer(root.miniCorner)
-            root.perFileFitted = true
+            const key = vw + "x" + vh
+            if (root.miniPlacedFor !== key) {
+                root.miniPlacedFor = key
+                root.placeMiniPlayer(root.miniCorner)
+            }
+            // The window it returns to takes the new video's size. A
+            // maximized one re-maximizes on exit: the fit then stays pending
+            // until that window is restored (applyPendingFitAfterRestore).
+            const r = root.miniRestore
+            if (r && !r.maximized) {
+                root.miniRestore = Object.assign({}, r, root.fittedRect(r, vw, vh))
+                root.noteFit(vw, vh, root.miniRestore)
+            }
+            return
+        }
+        if (!root.nativeTitleBar && root.savedGeo) {
+            // Custom fullscreen restores savedGeo on exit (and on a caption
+            // drag-out); a maximized restore re-maximizes and needs no size.
+            // From theater savedGeo is the theater rectangle: the fit then
+            // waits for leaveTheater().
+            if (!root.savedGeo.maximized && !root.theaterMode) {
+                root.savedGeo = Object.assign({}, root.savedGeo, root.fittedRect(root.savedGeo, vw, vh))
+                root.noteFit(vw, vh, root.savedGeo)
+            }
             return
         }
         if (root.isFullscreen || root.theaterMode || Native.isMaximized())
             return
-        const size = root.fittedVideoSize(Player.videoWidth, Player.videoHeight,
-                                         root.Screen.desktopAvailableWidth,
-                                         root.Screen.desktopAvailableHeight)
-        root.width = size.width
-        root.height = size.height
-        // Same origin convention as dragFromFullscreen: keep the fitted
-        // rectangle inside the desktop's available area.
-        root.x = Math.max(0, Math.min(root.x, root.Screen.desktopAvailableWidth - root.width))
-        root.y = Math.max(0, Math.min(root.y, root.Screen.desktopAvailableHeight - root.height))
-        root.perFileFitted = true
+        // Snapped to a screen half/quarter: the OS chose this rectangle, as
+        // with a snap on leaving maximized (applyPendingFitAfterRestore).
+        if (Native.isSnapped()) {
+            root.perFileFitted = true
+            return
+        }
+        const g = root.fittedRect({ x: root.x, y: root.y, width: root.width, height: root.height },
+                                  vw, vh, root.windowWorkArea())
+        root.width = g.width
+        root.height = g.height
+        root.x = g.x
+        root.y = g.y
+        root.noteFit(vw, vh, g)
+    }
+
+    // The rectangle holding this file's fit right now: the mini player's or
+    // fullscreen's restore rectangle, or the window itself; null when none
+    // does (theater, maximized).
+    function heldFitRect() {
+        if (root.miniPlayer)
+            return root.miniRestore
+        if (!root.nativeTitleBar && root.savedGeo)
+            return root.theaterMode ? null : root.savedGeo
+        if (root.isFullscreen || root.theaterMode || Native.isMaximized() || Native.isSnapped())
+            return null
+        return { width: root.width, height: root.height }
+    }
+
+    // The fit uses the first complete size report. If the display size
+    // changes again before the deadline (decoder reconfiguration, a
+    // transient first report) and the fitted rectangle is untouched, fit
+    // again to the final size (WindowGeometry.shouldRefit). Rotation,
+    // aspect override and manual sizing leave the window alone, as before.
+    function rearmFitForNewSize() {
+        if (root.perFileFitted
+                && WindowGeometry.shouldRefit(root.lastFit, Player.videoWidth, Player.videoHeight,
+                                              Date.now(), root.refitDeadlineMs, root.heldFitRect()))
+            root.perFileFitted = false
+    }
+
+    // The normal window rectangle, recorded once the geometry has been
+    // still for a moment in plain windowed mode. Maximizing switches the
+    // visibility before this settles, so it keeps the pre-maximize
+    // rectangle that a plain restore returns to.
+    property var normalGeo: null
+    Timer { id: normalGeoTimer; interval: 300; onTriggered: root.recordNormalGeo() }
+    function recordNormalGeo() {
+        // A snapped rectangle is Windowed to Qt but is not the normal one.
+        if (root.visibility === Window.Windowed && !root.theaterMode && !root.isFullscreen
+                && !root.miniPlayer && !Native.isMaximized() && !Native.isSnapped())
+            root.normalGeo = { x: root.x, y: root.y, width: root.width, height: root.height }
+    }
+
+    // Leaving maximized or macOS native fullscreen: a file opened meanwhile
+    // gets its pending fit only if the window came back to its remembered
+    // normal rectangle. Win+Arrow / edge snapping also lands in Windowed,
+    // with a rectangle the user or the OS chose; that one wins.
+    Timer { id: pendingFitTimer; interval: 150; onTriggered: root.applyPendingFitAfterRestore() }
+    function applyPendingFitAfterRestore() {
+        if (root.perFileFitted || root.visibility !== Window.Windowed || root.theaterMode
+                || root.isFullscreen || root.miniPlayer || Native.isMaximized())
+            return
+        if (!Native.isSnapped()
+                && WindowGeometry.isRestoreOf({ x: root.x, y: root.y, width: root.width, height: root.height },
+                                              root.normalGeo))
+            root.fitWindowToVideo()
+        else
+            root.perFileFitted = true
+    }
+    property int lastVisibility: Window.Hidden
+    onVisibilityChanged: {
+        const from = root.lastVisibility
+        root.lastVisibility = root.visibility
+        if (root.visibility === Window.Windowed
+                && (from === Window.Maximized || from === Window.FullScreen))
+            pendingFitTimer.restart()
+        normalGeoTimer.restart()
+        // preMaxGeo describes the normal rectangle only while maximized; a
+        // restore that bypassed toggleMaximized() (Win+Down, snap) would
+        // otherwise leave a stale rectangle for the next fullscreen exit.
+        if (root.visibility !== Window.Maximized && root.visibility !== Window.Hidden
+                && root.visibility !== Window.Minimized)
+            root.preMaxGeo = null
     }
 
     // A manual open refreshes the shared playback idle clock. Windowed
@@ -1108,7 +1298,10 @@ Window {
         viewportHeight: videoLoader.height
         // Theater already places controls below the video. Keep the margin
         // through fade-out so subtitles never drop behind a fading bar.
-        coveredHeight: !root.theaterLayout && osd.painting ? osd.height + 8 : 0
+        // The floating shelf stands on the bar (12 px gap) and counts too.
+        coveredHeight: root.theaterLayout ? 0
+            : playlistDrawer.painting ? osd.height + 12 + playlistDrawer.height + 8
+            : osd.painting ? osd.height + 8 : 0
     }
 
     // Cursor auto-hide during playback: the pointer goes blank once the OSD
@@ -1504,7 +1697,7 @@ Window {
             height: 40
             radius: 8
             color: openArea.containsMouse ? root.cBar : "#33181818"
-            border.color: openArea.containsMouse || activeFocus ? root.cAccent : "#33FFFFFF"
+            border.color: openArea.containsMouse || activeFocus ? root.cAccent : "#5CFFFFFF"
             border.width: 1
 
             Text {
@@ -1679,7 +1872,8 @@ Window {
         anchors.rightMargin: root.theaterLayout ? 0 : (root.width < 700 ? 16 : 28)
         anchors.bottom: root.theaterLayout ? parent.bottom : osd.top
         anchors.bottomMargin: root.theaterLayout ? 0 : 12
-        height: root.theaterLayout ? Math.max(172, root.height - titleBar.height) : root.playlistHeight
+        height: root.theaterLayout ? Math.max(172, root.height - titleBar.height) : Math.min(root.playlistHeight, playlistDrawer.fittedHeight)
+        maxHeight: root.playlistHeight
         width: root.theaterLayout ? root.theaterPlaylistWidth : root.width - 2 * (root.width < 700 ? 16 : 28)
         onInteraction: {
             if (playlistDrawer.shown) osd.showControlsNow()
@@ -2053,29 +2247,11 @@ Window {
                     onActivated: ReleaseChecker.openRepository()
                 }
             }
-            Column {
-                width: parent.width; spacing: 7
-                Row {
-                    width: parent.width; height: 34; spacing: 8
-                    FlatButton {
-                        objectName: "aboutUpdateButton"
-                        enabled: !Player.offline && !ReleaseChecker.checking && !ReleaseChecker.downloading && !ReleaseChecker.installing
-                        width: Math.max(implicitWidth, (parent.width - 8) / 2)
-                        label: "Check for updates"
-                        primary: true
-                        onActiveFocusChanged: if (activeFocus) aboutScroll.reveal(this)
-                        onActivated: ReleaseChecker.check()
-                    }
-                    FlatButton {
-                        objectName: "aboutReleasesButton"
-                        enabled: !Player.offline
-                        width: (parent.width - 8) / 2
-                        label: "Open releases"
-                        onActiveFocusChanged: if (activeFocus) aboutScroll.reveal(this)
-                        onActivated: ReleaseChecker.openReleases()
-                    }
-                }
-                Text { width: parent.width; visible: ReleaseChecker.status !== ""; text: ReleaseChecker.status; wrapMode: Text.WordWrap; color: ReleaseChecker.updateAvailable ? "#BFE4CD" : "#A5A5A5"; font.family: Fonts.ui; font.pixelSize: 12 }
+            AboutUpdateSection {
+                id: aboutUpdates
+                width: parent.width
+                offline: Player.offline
+                onRevealRequested: item => aboutScroll.reveal(item)
             }
         }
         }
@@ -2281,6 +2457,9 @@ Window {
             Player.setSpeed(1.0)
             root.aspectIdx = Preferences.defaultAspectIndex
             root.perFileFitted = false
+            root.lastFit = null
+            root.refitDeadlineMs = 0
+            root.miniPlacedFor = ""
             Qt.callLater(root.fitWindowToVideo)
             // F6d: a zoom/pan belongs to the video it was framed on.
             root.resetZoom()
@@ -2295,6 +2474,7 @@ Window {
             // A complete display-size pair for the fresh file landed: fit
             // the video once per file. Audio-only reports 0x0 and is
             // skipped inside fitWindowToVideo().
+            root.rearmFitForNewSize()
             root.fitWindowToVideo()
         }
         function onPauseChanged(paused) {
@@ -2355,6 +2535,8 @@ Window {
                 Qt.quit()
             } else if (name === "app-toggle-playlist") {
                 root.togglePlaylist()
+            } else if (name === "app-find-playlist") {
+                playlistDrawer.showSearch()
             } else if (name === "app-playback-info") {
                 // The panel no longer owns the keyboard (D4), so its own key
                 // reaches here while it is open and closes it again.
@@ -2510,6 +2692,8 @@ Window {
                 }
                 aboutBox.visible = true
                 ReleaseChecker.check()
+                // The panel opens at the top; show where the answer appears.
+                Qt.callLater(aboutUpdates.revealUpdate)
             } else if (name === "app-about") {
                 aboutBox.visible = true
             } else if (name === "app-subtitle-cycle") {
@@ -2574,7 +2758,10 @@ Window {
     }
 
     // Saved geometry (SettingsStore.windowGeometry) if at least a title-bar
-    // sized corner of it lies on one of the current screens; null otherwise.
+    // sized corner of it lies on one of the current screens, moved fully
+    // into the work area of the screen it overlaps most; null otherwise. Without the clamp a
+    // window that had crept above the top edge came back with its caption
+    // off-screen, and a frameless window cannot be dragged back from there.
     function savedWindowRect() {
         const geo = Settings.windowGeometry()
         if (!geo || geo.width === undefined || geo.height === undefined
@@ -2585,15 +2772,15 @@ Window {
         const x = Math.round(Number(geo.x)), y = Math.round(Number(geo.y))
         if (!isFinite(w) || !isFinite(h) || !isFinite(x) || !isFinite(y))
             return null
-        const screens = Qt.application.screens
-        for (let i = 0; i < screens.length; ++i) {
-            const s = screens[i]
-            const overlapW = Math.min(x + w, s.virtualX + s.width) - Math.max(x, s.virtualX)
-            const overlapH = Math.min(y + h, s.virtualY + s.height) - Math.max(y, s.virtualY)
-            if (overlapW >= 200 && overlapH >= 120)
-                return { x: x, y: y, width: Math.min(w, s.width), height: Math.min(h, s.height) }
-        }
-        return null
+        const screens = []
+        for (const s of Qt.application.screens)
+            screens.push({ x: s.virtualX, y: s.virtualY, width: s.width, height: s.height })
+        const i = WindowGeometry.bestScreen({ x: x, y: y, width: w, height: h }, screens, 200, 120)
+        if (i < 0)
+            return null
+        const s = screens[i]
+        return WindowGeometry.placeOnArea({ x: x, y: y, width: w, height: h },
+            Native.screenWorkArea(Math.round(s.x + s.width / 2), Math.round(s.y + s.height / 2)))
     }
 
     Component.onCompleted: {

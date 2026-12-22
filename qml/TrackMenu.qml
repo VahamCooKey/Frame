@@ -276,32 +276,22 @@ Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: text !== ""
                     text: row.modelData.detail || ""
+                    topPadding: 2 // one baseline with the 13 px label
                     color: Colors.textDim
                     font.family: Fonts.ui
                     font.pixelSize: 12
                 }
-                Rectangle {
-                    id: toggle
-                    readonly property bool on: root.toggleStates[row.modelData.id] === true
+                ToggleSwitch {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: row.modelData.toggle === true
-                    width: 32; height: 18; radius: 9
-                    color: on ? Colors.accent : Colors.trackOff
-                    border.color: on ? Colors.accent : Colors.trackOffBorder
-                    Behavior on color { ColorAnimation { duration: Native.animationsEnabled() ? 120 : 0 } }
-                    Rectangle {
-                        width: 14; height: 14; radius: 7
-                        y: 2
-                        x: toggle.on ? toggle.width - width - 2 : 2
-                        color: toggle.on ? Colors.knobOn : Colors.knobOff
-                        Behavior on x { NumberAnimation { duration: Native.animationsEnabled() ? 120 : 0 } }
-                    }
+                    checked: root.toggleStates[row.modelData.id] === true
                 }
                 // Rows that open a panel or dialog show their key as dim text.
                 Text {
                     anchors.verticalCenter: parent.verticalCenter
                     visible: row.modelData.opens === true && text !== ""
                     text: row.modelData.opens ? KeyNames.forCommand(row.modelData.command || "") : ""
+                    topPadding: 2
                     color: Colors.textDim
                     font.family: Fonts.ui
                     font.pixelSize: 12

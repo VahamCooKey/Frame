@@ -20,11 +20,10 @@ Item {
             required property var modelData
 
             readonly property real markX: Player.duration > 0
-                ? Math.min(parent.width - width,
-                           Math.max(0, modelData / Player.duration * parent.width))
+                ? Math.max(0, Math.min(1, modelData / Player.duration)) * parent.width
                 : 0
 
-            x: markX
+            x: Math.max(1, Math.min(parent.width - 1, markX)) - width / 2
             width: 10                       // hit target; the visual is 2px
             height: parent.height
 

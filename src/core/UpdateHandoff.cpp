@@ -83,9 +83,13 @@ UpdateHandoff::~UpdateHandoff() { m_checker.setPrepareHandoff({}); }
 QString UpdateHandoff::install(const QStringList &pendingArguments, const QString &expectedPackage)
 {
     if (m_checker.mode() == "offline") return tr("Frame is fully offline.");
-    if (m_windows.hasOtherMedia()) return tr("Finish playback in the other Frame window before installing.");
+    // Refusals also go to the checker's status: the HUD can sit under the
+    // About panel, and Settings → Updates shows the status as well.
+    const auto refuse = [this](const QString &problem) { m_checker.report(problem); return problem; };
+    if (m_windows.hasOtherMedia()) return refuse(tr("Finish playback in the other Frame window before installing."));
+    // Already preparing: the status shows that progress; keep it.
     if (m_checker.installing()) return tr("Frame is already preparing the installer.");
-    if (!m_checker.readyToInstall()) return tr("The update is not ready to install.");
+    if (!m_checker.readyToInstall()) return refuse(tr("The update is not ready to install."));
     m_request = pendingArguments;
     if (m_checker.installNow(expectedPackage)) return {};
     m_request.clear();

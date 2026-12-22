@@ -73,7 +73,6 @@ Flow {
                 color: Colors.textDim
                 font.family: Fonts.ui
                 font.pixelSize: root.labelSize
-                font.weight: Font.Medium
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter

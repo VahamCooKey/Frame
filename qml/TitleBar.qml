@@ -23,7 +23,9 @@ Rectangle {
     // fullscreen the middle caption button leaves fullscreen; it used to
     // offer Maximize, which maximized the still-fullscreen window.
     readonly property bool fullscreen: Window.window !== null && Window.window.isFullscreen === true
-    readonly property bool hovered: barHover.hovered
+    // The maximize button is a native hit region on Windows (Snap Layouts),
+    // so hovering it is reported by the window, not by QML.
+    readonly property bool hovered: barHover.hovered || (root.windowsCaption && Native.maximizeButtonHovered)
 
     signal interaction()
 
@@ -53,8 +55,36 @@ Rectangle {
                           ? (root.fullscreen ? "Exit fullscreen" : root.maximized ? "Restore" : "Maximize")
                           : "Close"
         readonly property bool playerControl: true
-        color: captionPointer.pressed ? (buttonId === "close" ? "#B50D1C" : "#353535")
-             : captionPointer.containsMouse ? (buttonId === "close" ? "#C42B1C" : "#2D2D2D")
+        // Windows 11 Snap Layouts: the OS shows its layout flyout over a
+        // window's maximize button only if WM_NCHITTEST answers HTMAXBUTTON
+        // there, so on Windows this button's rectangle is handed to the
+        // native window, which then owns its pointer input and reports
+        // hover/press/click back. Not in fullscreen (it exits fullscreen
+        // there), not while the caption is hidden or fading out, and not
+        // under an in-window dialog (main.qml captionCovered).
+        readonly property bool nativeOwned: buttonId === "maximize" && root.windowsCaption
+                                            && root.visible && root.enabled && !root.fullscreen
+                                            && !(Window.window && Window.window.captionCovered === true)
+        readonly property rect nativeRect: {
+            // Dependencies mapToItem cannot see: the row moves with the width.
+            const dependsOn = buttonsRow.x + captionButton.x + root.width + root.height
+            if (!nativeOwned)
+                return Qt.rect(0, 0, 0, 0)
+            const p = captionButton.mapToItem(null, 0, 0)
+            return Qt.rect(p.x, p.y, captionButton.width, captionButton.height)
+        }
+        onNativeRectChanged: if (buttonId === "maximize")
+            Native.setMaximizeButtonRect(nativeRect.x, nativeRect.y, nativeRect.width, nativeRect.height)
+        Component.onDestruction: if (buttonId === "maximize") Native.setMaximizeButtonRect(0, 0, 0, 0)
+        readonly property bool shownPressed: captionPointer.pressed || (nativeOwned && Native.maximizeButtonPressed)
+        readonly property bool shownHovered: captionPointer.containsMouse || (nativeOwned && Native.maximizeButtonHovered)
+        Connections {
+            target: captionButton.nativeOwned ? Native : null
+            function onMaximizeButtonClicked() { captionButton.activate() }
+            function onMaximizeButtonStateChanged() { if (Native.maximizeButtonHovered) root.interaction() }
+        }
+        color: shownPressed ? (buttonId === "close" ? "#B50D1C" : "#353535")
+             : shownHovered ? (buttonId === "close" ? "#C42B1C" : "#2D2D2D")
              : "transparent"
         activeFocusOnTab: true
         border.width: activeFocus ? 1 : 0
@@ -71,7 +101,7 @@ Rectangle {
             anchors.centerIn: parent
             width: 18; height: 18
             source: captionButton.iconSource
-            opacity: root.windowActive || captionPointer.containsMouse ? 1 : 0.6
+            opacity: root.windowActive || captionButton.shownHovered ? 1 : 0.6
         }
         MouseArea {
             id: captionPointer

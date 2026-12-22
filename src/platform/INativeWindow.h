@@ -1,4 +1,10 @@
-// CONTRACT v4 — owned by lead. Amend via CONTRACTS.md only.
+// CONTRACT v5 — owned by lead. Amend via CONTRACTS.md only.
+// v5: Windows Snap. isSnapped() (half/quarter-snapped windows are Windowed
+//     to Qt, so the auto-fit must ask), setSnapEnabled() (the mini player
+//     opts out), restoreGeometry() (the normal rectangle behind a maximized
+//     or snapped window, saved on quit and read by QML) and the caption maximize button's
+//     native hit region for the Windows 11 Snap Layouts flyout. All have
+//     no-op defaults; only Windows implements them.
 // v4: amendment A54 — revealInFileManager(path): the screenshot toast's
 //     "show in folder". NativeWindowBase opens the folder; Windows selects
 //     the file in Explorer.
@@ -40,6 +46,10 @@ struct TitleBarLayout {
 class INativeWindow : public QObject {
     Q_OBJECT
     Q_PROPERTY(bool alwaysOnTop READ alwaysOnTop WRITE setAlwaysOnTop NOTIFY alwaysOnTopChanged)
+    // Pointer state of the caption maximize button while the OS owns it as a
+    // native hit region (setMaximizeButtonRect); QML draws hover/press from it.
+    Q_PROPERTY(bool maximizeButtonHovered READ maximizeButtonHovered NOTIFY maximizeButtonStateChanged)
+    Q_PROPERTY(bool maximizeButtonPressed READ maximizeButtonPressed NOTIFY maximizeButtonStateChanged)
 public:
     explicit INativeWindow(QObject *parent = nullptr) : QObject(parent) {}
     ~INativeWindow() override = default;
@@ -57,6 +67,23 @@ public:
     Q_INVOKABLE virtual void toggleMaximize() = 0;
     Q_INVOKABLE virtual void minimize() = 0;
     Q_INVOKABLE virtual bool isMaximized() const = 0;
+    // Snapped to a screen half/quarter (or vertically maximized) by the OS.
+    // Qt reports that as Windowed; the rectangle is the OS's, not ours.
+    Q_INVOKABLE virtual bool isSnapped() const { return false; }
+    // Whether dragging to screen edges/corners may snap the window. Off for
+    // the mini player, which the user parks in corners by hand.
+    Q_INVOKABLE virtual void setSnapEnabled(bool enabled) { Q_UNUSED(enabled); }
+
+    // The caption maximize button in window (logical) coordinates; an empty
+    // rectangle while the caption is hidden. Windows answers it as the
+    // native maximize button so hovering it opens Snap Layouts; clicks then
+    // arrive as maximizeButtonClicked().
+    Q_INVOKABLE virtual void setMaximizeButtonRect(qreal x, qreal y, qreal width, qreal height)
+    {
+        Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(width); Q_UNUSED(height);
+    }
+    virtual bool maximizeButtonHovered() const { return false; }
+    virtual bool maximizeButtonPressed() const { return false; }
 
     // The user's windowed preference survives fullscreen's temporary native
     // topmost placement. Changing it must not recreate a custom native frame.
@@ -130,6 +157,16 @@ public:
     virtual void allowForegroundHandoff(qint64 processId) = 0;
     virtual void raiseToFront(const char *reason = "raise") = 0;
 
+    // The normal (restore) rectangle in logical pixels while the window is
+    // maximized or snapped, so quitting does not save the OS's rectangle;
+    // invalid otherwise (the current geometry is the normal one). QML uses
+    // it too: a maximize by Win+Up or a drag to the top never went through
+    // the caption's toggleMaximized(), so preMaxGeo is not set. After the
+    // native window is gone (closed) it answers what it was at destruction.
+    Q_INVOKABLE virtual QRect restoreGeometry() const { return {}; }
+
 signals:
     void alwaysOnTopChanged(bool enabled);
+    void maximizeButtonStateChanged();
+    void maximizeButtonClicked();
 };

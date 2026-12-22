@@ -33,6 +33,7 @@ Item {
         ] },
         { title: "View and playlist", rows: [
             { label: "Show playlist", parts: [{ command: "script-message app-toggle-playlist" }] },
+            { label: "Find in playlist", parts: [{ command: "script-message app-find-playlist" }] },
             { label: "Previous/next video", parts: [{ command: "playlist-prev" }, { command: "playlist-next" }] },
             { label: "Fullscreen", parts: [{ command: "script-message app-toggle-fullscreen" }] },
             { label: "Theater layout", parts: [{ command: "script-message app-toggle-theater" }] },

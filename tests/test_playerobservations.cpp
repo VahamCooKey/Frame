@@ -134,6 +134,12 @@ private slots:
         player.command({"set", "sid", plainId});
         QTRY_VERIFY(safeArea->property("plainTextSelected").toBool());
         QTRY_COMPARE(raised(), 208);
+        // The floating shelf on top of the bar, at the smallest window: a far
+        // larger lift, which the engine must accept rather than refuse.
+        safeArea->setProperty("coveredHeight", 288);
+        QTRY_COMPARE(raised(), 576);
+        safeArea->setProperty("coveredHeight", 104);
+        QTRY_COMPARE(raised(), 208);
         QCOMPARE(safeArea->property("offsetSupported").toBool(), offsetSupported);
         const auto position = player.mpvProperty("sub-pos");
         safeArea->setProperty("coveredHeight", 0); // hidden controls / theater
